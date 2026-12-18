@@ -1,6 +1,7 @@
 .PHONY: help install setup build start http test check doctor status stop bridge-stop bridge-test go-build go-setup go-start go-http go-test go-check check-all package package-go package-all verify-go verify-packages lan-pack lan-check lan-connect lan-background windows-test skill-install
 
 GO ?= go
+UPX_BIN ?= upx
 PYTHON ?= python3
 PWSH ?= pwsh
 GO_BINARY := dist/go/keyshot-mcp-go$(shell $(GO) env GOEXE 2>/dev/null)
@@ -25,7 +26,7 @@ help:
 install:
 	$(GO) -C go-server mod download
 build go-build:
-	CGO_ENABLED=0 $(GO) -C go-server build -trimpath -buildvcs=false -ldflags="-s -w" -o "$(abspath $(GO_BINARY))" ./cmd/keyshot-mcp
+	GO="$(GO)" UPX_BIN="$(UPX_BIN)" $(PYTHON) packaging/package.py --binary "$(abspath $(GO_BINARY))"
 setup go-setup: build
 	"$(GO_BINARY)" setup --output .mcp.json
 	"$(GO_BINARY)" setup --output .local/mcp-go.json
@@ -47,11 +48,11 @@ verify-go: build
 go-check: go-test verify-go
 check check-all: go-check bridge-test
 package package-go:
-	GO="$(GO)" $(PYTHON) packaging/package.py
+	GO="$(GO)" UPX_BIN="$(UPX_BIN)" $(PYTHON) packaging/package.py
 package-all:
-	GO="$(GO)" $(PYTHON) packaging/package.py --all-platforms
+	GO="$(GO)" UPX_BIN="$(UPX_BIN)" $(PYTHON) packaging/package.py --all-platforms
 verify-packages:
-	GO="$(GO)" $(PYTHON) packaging/verify_archives.py
+	GO="$(GO)" UPX_BIN="$(UPX_BIN)" $(PYTHON) packaging/verify_archives.py
 lan-pack lan-check lan-connect lan-background:
 	$(PYTHON) scripts/lan-http.py $(@:lan-%=%)
 .PHONY: bridge-script

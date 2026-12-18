@@ -36,7 +36,6 @@ def package(path, settings):
         temp = Path(work) / "pair.zip"
         with zipfile.ZipFile(temp, "w", zipfile.ZIP_DEFLATED) as out:
             out.writestr("keyshot_bridge.py", bridge_script())
-            out.write(ROOT / "docs/LAN-HTTP.md", "README.md")
             out.write(ROOT / "scripts/windows/keyshot.ps1", "keyshot.ps1")
             out.writestr("pair.json", json.dumps(settings, indent=2))
         temp.chmod(0o600)

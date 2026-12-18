@@ -7,11 +7,20 @@ description: 安装、配对和诊断 KeyShot Studio 2025 的 MCP 桥接，使�
 
 ## 安装与连接
 
-先从用户描述和现有配置判断客户端与 KeyShot 是否同机。缺少这个信息时先询问。确认 KeyShot 版本、系统、目标 CPU，按运行 MCP 服务的机器选择发行包。使用本技能随附的项目或插件根目录（本文件上两级）。详细步骤见 [安装说明](../../README.md) 和 [局域网说明](../../docs/LAN-HTTP.md)。
+先从用户描述和现有配置判断客户端与 KeyShot 是否同机。缺少这个信息时先询问。确认 KeyShot 版本、系统、目标 CPU，按运行 MCP 服务的机器选择发行包。使用本技能随附的项目或插件根目录（本文件上两级）。
 
-- 解压版运行 setup.sh 或 setup.cmd。源码版按 README 执行 make setup 初始化 Go MCP 入口。保留现有配置，不回显 token。
+| 发行包后缀 | 目标平台 |
+| --- | --- |
+| darwin-arm64 | macOS Apple Silicon（M 系列） |
+| darwin-amd64 | macOS Intel |
+| windows-amd64 | Windows Intel/AMD 64 位 |
+| linux-amd64 | Linux Intel/AMD 64 位控制端 |
+| linux-arm64 | Linux ARM64 控制端 |
+
+- 解压版在包根目录运行 `sh ./scripts/setup.sh`（macOS/Linux）或 `scripts\setup.cmd`（Windows）。源码版执行 `make setup`。初始化后使用生成的 `.mcp.json` 注册 MCP。默认用户配置为 `~/.config/keyshot-mcp/config.json`，保留现有配置，不回显 token。
 - 同机在 KeyShot 脚本控制台运行发行包的 bridge/keyshot_bridge.py，源码版先执行 make bridge-script 生成 dist/keyshot_bridge.py。系统 Python 不能加载 KeyShot 的 lux。
-- 异机先确认可信私网、目标 IPv4 和来源网卡，再制作私有包。仅交付给目标用户。Windows 在 PowerShell 执行 keyshot.ps1 install（或运行脚本后选择菜单 1），再在 KeyShot 中运行 keyshot_bridge.py。统一运行同一个 Python 脚本。Windows 优先读取已有 lan.json，否则使用 config.json；KEYSHOT_MCP_CONFIG 可显式覆盖。安装完成后仍需在 KeyShot 内启动。
+- 异机先确认可信私网、目标 IPv4 和来源网卡。在包根目录运行 `python3 scripts/lan-http.py pack --host <Windows IPv4>`，需要时附加 `--client`、`--port`、`--idle`、`--output`，默认生成 `.local/KeyShot-LAN.zip`，端口 47831，空闲退出关闭。私有包仅交付给目标用户。Windows 解压后在 PowerShell 执行 `.\keyshot.ps1 install`（或菜单 1），再在 KeyShot 中运行安装提示中的 keyshot_bridge.py。Windows 优先读取已有 lan.json，否则使用 config.json；KEYSHOT_MCP_CONFIG 可显式覆盖。
+- 局域网包生成后，在 Windows 启动桥接，控制端运行 `python3 scripts/lan-http.py connect --host <Windows IPv4>`，认证成功后保存目标地址。防火墙放行与修复需在确认具体规则后通过管理员 PowerShell 执行 keyshot.ps1 对应模式。
 - 优先调用 keyshot_status，再用 keyshot_get_scene 限制一个节点验证脚本线程。工具列表缺失时检查注册和客户端重新加载情况，必要时使用 Go doctor。CLI 成功仅证明独立客户端可连接。
 
 ## 排障

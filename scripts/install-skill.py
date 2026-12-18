@@ -20,7 +20,7 @@ def main():
         "使用本技能随附的项目或插件根目录（本文件上两级）。",
         f"使用本机项目根目录 `{ROOT}` 执行相关命令。",
     ).replace(
-        "(../../README.md)", f"(<{ROOT / 'README.md'}>)"
+        "(../../docs/GO_AND_PACKAGING.md)", f"(<{ROOT / 'docs' / 'GO_AND_PACKAGING.md'}>)"
     ).replace(
         "(../../docs/LAN-HTTP.md)", f"(<{ROOT / 'docs' / 'LAN-HTTP.md'}>)"
     )

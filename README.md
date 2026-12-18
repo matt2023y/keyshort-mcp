@@ -4,7 +4,7 @@ Go MCP Server 支持 15 个工具。通过 KeyShot 内置的 Python 调用 lux�
 
 ## 快速开始
 
-1. 若使用解压后的发布包，先看 [README_FIRST.md](packaging/README_FIRST.md)。源码版执行 `make setup` 后使用 .mcp.json 或 .local/mcp-go.json。
+1. 若使用解压后的发布包，先看 [Go 与打包](docs/GO_AND_PACKAGING.md)。源码版执行 `make setup` 后使用 .mcp.json 或 .local/mcp-go.json。
 2. 同机在 KeyShot 的脚本控制台运行发行包内 bridge/keyshot_bridge.py，源码版先用 `make bridge-script` 生成 `dist/keyshot_bridge.py`。首次运行可创建本机配置，已有配置保留。异机请按 [局域网配对](docs/LAN-HTTP.md) 安装通用桥接脚本。
 3. 源码版运行 `make status` 检查 HTTP，再用 `make doctor` 只读查询场景。结束时 `make stop`。Go 发行包直接执行 bin 下的程序并传入 status、doctor 或 stop。
 4. [Skill](skills/keyshot-mcp/SKILL.md) 随包提供。打包和跨平台测试见 [Go 与打包](docs/GO_AND_PACKAGING.md)。

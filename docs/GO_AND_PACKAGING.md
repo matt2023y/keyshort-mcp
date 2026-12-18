@@ -27,17 +27,34 @@ make verify-packages
 
 输出目录为 `dist/packages/`。默认目标为 macOS arm64/amd64、Windows amd64、Linux amd64/arm64。Linux 包用于控制端，KeyShot 桥接运行在具备 KeyShot 的机器上。
 
+按照运行 Go MCP Server 的电脑选择包。
+
+| ZIP 后缀 | 目标平台 | 初始化命令 |
+| --- | --- | --- |
+| darwin-arm64 | macOS Apple Silicon（M 系列） | `sh ./scripts/setup.sh` |
+| darwin-amd64 | macOS Intel | `sh ./scripts/setup.sh` |
+| windows-amd64 | Windows Intel/AMD 64 位 | `scripts\setup.cmd` |
+| linux-amd64 | Linux Intel/AMD 64 位 | `sh ./scripts/setup.sh` |
+| linux-arm64 | Linux ARM64 | `sh ./scripts/setup.sh` |
+| KeyShot-LAN | Windows KeyShot 局域网桥接 | `.\keyshot.ps1 install` |
+
+打包输出 ZIP 和公共发行包的 SHA256SUMS。平台说明和发布记录保存在项目文档中。
+
 可指定其他 Go 目标
 
 ```sh
 python3 packaging/package.py --targets windows/arm64,linux/amd64
 ```
 
-打包工具使用 Python 3.9+ 标准库，Go 交叉编译禁用 CGO。每个 ZIP 包含独立二进制、桥接脚本、初始化脚本、Codex plugin 清单、Skill、文档、构建信息和第三方许可证。
+打包工具使用 Python 3.9+ 标准库，Go 交叉编译禁用 CGO。每个 ZIP 包含独立二进制、桥接脚本、初始化和局域网管理脚本、Codex plugin 清单、MCP 配置模板、独立可用的 Skill、平台版本元数据和第三方许可证。
 
-在固定目录解压后，macOS/Linux 运行 `sh ./setup.sh`，Windows 运行 `setup.cmd`，然后使用包内 `.mcp.json`。移动目录后重新初始化即可更新绝对路径。
+编译统一使用 `-trimpath -ldflags="-s -w -buildid="`。Windows 和 Linux 二进制使用 `upx --best --lzma` 压缩，并通过 `upx -t` 校验，构建机需安装 UPX（可用 make 的 UPX_BIN 变量指定路径）。macOS 产物保留 Go 精简编译结果，UPX 5.3.1 拒绝这两个 Mach-O 目标。压缩方式、压缩前后大小及 UPX 版本记录于 `build-info.json`。验证时解压副本检查 Go 构建元数据，原发行二进制用于本机启动测试。
 
-`SHA256SUMS` 记录当前版本发布 ZIP 的校验和，在输出目录可运行 `shasum -a 256 -c SHA256SUMS`。构建依赖见包内 `build-info/go.mod` 和 `go.sum`。打包只包含明确列出的交付文件，用户配对数据与模型存放在本机。
+第三方依赖的名称、版本及完整许可声明集中在 `THIRD_PARTY_LICENSES.txt`。
+
+在固定目录解压后，macOS/Linux 运行 `sh ./scripts/setup.sh`，Windows 运行 `scripts\setup.cmd`，然后使用包内 `.mcp.json`。移动目录后重新初始化即可更新绝对路径。
+
+`SHA256SUMS` 记录当前版本发布 ZIP 的校验和，在输出目录可运行 `shasum -a 256 -c SHA256SUMS`。平台版本信息见包内 `build-info.json`，源码依赖清单保存在项目中。打包只包含明确列出的交付文件，用户配对数据与模型存放在本机。
 
 ## 验证
 

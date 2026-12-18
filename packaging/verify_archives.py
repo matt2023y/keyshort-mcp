@@ -12,6 +12,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = ROOT / "dist/packages"
 GO = os.environ.get("GO", "go")
+UPX = os.environ.get("UPX_BIN", "upx")
 
 
 def run(args, **kwargs):
@@ -39,14 +40,17 @@ def main():
                 root = roots.pop()
                 info = json.loads(zipped.read(root + "/build-info.json"))
                 assert json.loads(zipped.read(root + "/.codex-plugin/plugin.json"))["name"] == root
-                assert json.loads(zipped.read(root + "/third-party/modules.json"))
+                notices = zipped.read(root + "/THIRD_PARTY_LICENSES.txt")
+                assert b"Module: github.com/modelcontextprotocol/go-sdk" in notices
+                assert b"--- LICENSE" in notices
                 assert not any(v in n for n in names for v in ["/node_modules/", "/.local/", "/.env", "/__pycache__/", "/config.json"])
                 assert "/Users/" not in zipped.read(root + "/.mcp.json").decode()
                 assert "KEYSHOT_BRIDGE_TOKEN" not in zipped.read(root + "/.mcp.json").decode()
                 assert info["version"] == version
+                assert not any(Path(n).name.lower() in {"readme.md", "readme_first.md", "lan_release_notes.md", "release_notes.md"} for n in names)
                 assert not any(Path(n).name in ("lan.json","pair.json") for n in names)
                 for file in ("skills/keyshot-mcp/SKILL.md", "scripts/lan-http.py", "scripts/windows/keyshot.ps1",
-                             "docs/LAN-HTTP.md", "bridge/keyshot_bridge.py", "README_FIRST.md", "docs/GO_AND_PACKAGING.md"):
+                             "bridge/keyshot_bridge.py"):
                     assert root + "/" + file in names
                 assert not any(n.endswith("/keyshot_lan.py") for n in names)
                 assert zipped.read(root + "/bridge/keyshot_bridge.py") == runpy.run_path(str(ROOT / "scripts/lan-http.py"))["bridge_script"]()
@@ -58,9 +62,24 @@ def main():
                 package = folder / root
                 assert info["variant"] == "go"
                 goos, goarch = info["target"].split("/")
+                expected_files = {".codex-plugin/plugin.json", ".mcp.json", "build-info.json", "THIRD_PARTY_LICENSES.txt",
+                                  "skills/keyshot-mcp/SKILL.md", "scripts/lan-http.py",
+                                  "scripts/windows/keyshot.ps1", "bridge/keyshot_bridge.py",
+                                  "scripts/setup.cmd" if goos == "windows" else "scripts/setup.sh",
+                                  "bin/keyshot-mcp-go.exe" if goos == "windows" else "bin/keyshot-mcp-go"}
+                assert {n.removeprefix(root + "/") for n in names} == expected_files
                 binary = package / "bin" / ("keyshot-mcp-go.exe" if goos == "windows" else "keyshot-mcp-go")
-                metadata = run([GO, "version", "-m", str(binary)])
-                for expected in ["GOOS=" + goos, "GOARCH=" + goarch, "CGO_ENABLED=0"]:
+                assert info["trimpath"] and binary.stat().st_size == info["binaryBytes"]
+                metadata_binary = binary
+                if goos in ("linux", "windows"):
+                    assert info["compression"] == "upx" and info["binaryBytes"] < info["originalBytes"]
+                    run([UPX, "-t", str(binary)])
+                    metadata_binary = folder / ("unpacked-" + binary.name)
+                    run([UPX, "-d", "-o", str(metadata_binary), str(binary)])
+                else:
+                    assert info["compression"] == "none"
+                metadata = run([GO, "version", "-m", str(metadata_binary)])
+                for expected in ["GOOS=" + goos, "GOARCH=" + goarch, "CGO_ENABLED=0", "-trimpath=true"]:
                     assert expected in metadata, expected
                 if info["target"] == host:
                     native = package
@@ -74,9 +93,9 @@ def main():
         env = {**os.environ, "KEYSHOT_MCP_CONFIG": str(config)}
         package = native
         if os.name == "nt":
-            run(["cmd", "/c", str(package / "setup.cmd")], cwd=extraction, env=env)
+            run(["cmd", "/c", str(package / "scripts/setup.cmd")], cwd=extraction, env=env)
         else:
-            run(["sh", str(package / "setup.sh")], cwd=extraction, env=env)
+            run(["sh", str(package / "scripts/setup.sh")], cwd=extraction, env=env)
         assert config.read_text() == config_text, "Setup overwrote shared configuration"
         servers = json.loads((package / ".mcp.json").read_text())["mcpServers"]
         for value in servers.values():

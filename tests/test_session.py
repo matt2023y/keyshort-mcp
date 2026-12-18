@@ -87,10 +87,12 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn(token, result.stdout+result.stderr)
         self.assertEqual(self.path.read_text(), raw)
         with zipfile.ZipFile(out) as z:
+            self.assertEqual(set(z.namelist()), {"keyshot_bridge.py", "keyshot.ps1", "pair.json"})
             self.assertEqual(z.read("keyshot_bridge.py"), runpy.run_path(str(ROOT/"scripts/lan-http.py"))["bridge_script"]())
             self.assertNotIn("keyshot_lan.py", z.namelist())
             self.assertEqual(json.loads(z.read("pair.json")), dict(token=token, bridgeHost="10.0.1.25",
                               allowedClient="10.0.1.26", idleSeconds=45, bridgePort=51450))
             self.assertIn("keyshot.ps1", z.namelist())
             self.assertFalse(any(name.endswith(".cmd") for name in z.namelist()))
+        self.assertEqual(list(self.home.glob("pair*")), [out])
         self.assertNotEqual(subprocess.run(args, env=env, capture_output=True).returncode, 0)
