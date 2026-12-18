@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import zipfile
+from build_tools import resolve_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = ROOT / "dist" / "packages"
@@ -20,7 +21,8 @@ UPX = os.environ.get("UPX_BIN", "upx")
 
 
 def run(args, cwd=ROOT, env=None):
-    return subprocess.run(args, cwd=cwd, env=env, check=True, text=True, capture_output=True).stdout.strip()
+    command = [resolve_tool(args[0]), *args[1:]]
+    return subprocess.run(command, cwd=cwd, env=env, check=True, text=True, capture_output=True).stdout.strip()
 
 
 def build_binary(binary, target):
@@ -106,18 +108,24 @@ def add_setup(stage, windows):
 
 def archive(stage, destination):
     # Stable file ordering/timestamps make identical inputs produce identical ZIPs.
-    temporary = destination.with_suffix(".zip.tmp")
-    with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
-        for path in sorted(stage.rglob("*")):
-            if not path.is_file():
-                continue
-            info = zipfile.ZipInfo(stage.name + "/" + path.relative_to(stage).as_posix(), (2020, 1, 1, 0, 0, 0))
-            info.create_system = 3
-            mode = 0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644
-            info.external_attr = (stat.S_IFREG | mode) << 16
-            info.compress_type = zipfile.ZIP_DEFLATED
-            output.writestr(info, path.read_bytes(), compresslevel=9)
-    os.replace(temporary, destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, prefix=destination.name + ".", suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as output:
+            for path in sorted(stage.rglob("*")):
+                if not path.is_file():
+                    continue
+                info = zipfile.ZipInfo(stage.name + "/" + path.relative_to(stage).as_posix(), (2020, 1, 1, 0, 0, 0))
+                info.create_system = 3
+                mode = 0o755 if path.stat().st_mode & stat.S_IXUSR else 0o644
+                info.external_attr = (stat.S_IFREG | mode) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                output.writestr(info, path.read_bytes(), compresslevel=9)
+        temporary.chmod(0o644)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def package(target, version):
@@ -176,3 +184,5 @@ if __name__ == "__main__":
         main()
     except subprocess.CalledProcessError as error:
         raise SystemExit(error.stderr.strip() or str(error)) from error
+    except FileNotFoundError as error:
+        raise SystemExit(str(error)) from error

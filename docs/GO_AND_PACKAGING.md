@@ -11,6 +11,8 @@ make install
 make setup
 ```
 
+macOS 构建会查找 PATH 中的 Go、UPX，并兼容 Homebrew 的 /opt/homebrew/bin、/usr/local/bin 及 Go 的 /usr/local/go/bin 安装路径。也可执行 `make package-all GO=/opt/homebrew/bin/go UPX_BIN=/opt/homebrew/bin/upx` 显式指定工具。
+
 二进制在 `dist/go/keyshot-mcp-go`（Windows 为 .exe）。初始化生成 `.mcp.json` 和 `.local/mcp-go.json`，并复用已有的 `~/.config/keyshot-mcp/config.json`。初始化时会迁移客户端配置中的旧 KeyShot 入口，保留其他 MCP 服务。
 
 默认 stdio 进程由 MCP 客户端管理。手动启动可用 `make start`。需要 HTTP 时用 `make http`，默认 `http://127.0.0.1:47832/mcp`，使用用户配置中的 `mcpToken` 认证。

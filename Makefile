@@ -2,6 +2,10 @@
 
 GO ?= go
 UPX_BIN ?= upx
+# Keep Homebrew and the standard Go installer available to non-login shells.
+ifeq ($(shell uname -s),Darwin)
+export PATH := $(PATH):/opt/homebrew/bin:/usr/local/bin:/usr/local/go/bin
+endif
 PYTHON ?= python3
 PWSH ?= pwsh
 GO_BINARY := dist/go/keyshot-mcp-go$(shell $(GO) env GOEXE 2>/dev/null)

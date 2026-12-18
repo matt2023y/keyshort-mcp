@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import tempfile
 import zipfile
+from build_tools import resolve_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = ROOT / "dist/packages"
@@ -16,7 +17,7 @@ UPX = os.environ.get("UPX_BIN", "upx")
 
 
 def run(args, **kwargs):
-    return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs).stdout.strip()
+    return subprocess.run([resolve_tool(args[0]), *args[1:]], check=True, text=True, capture_output=True, **kwargs).stdout.strip()
 
 
 def main():
@@ -102,9 +103,12 @@ def main():
             assert Path(value["command"]).is_absolute()
             assert value["env"]["KEYSHOT_MCP_CONFIG"] == str(config)
         executable = native / "bin" / ("keyshot-mcp-go.exe" if os.name == "nt" else "keyshot-mcp-go")
-        subprocess.run([GO, "-C", str(ROOT / "go-server"), "run", "./cmd/verify", "--binary", str(executable), "--fixture", str(ROOT / "tests/fake_keyshot.py")], cwd=ROOT, check=True)
+        subprocess.run([resolve_tool(GO), "-C", str(ROOT / "go-server"), "run", "./cmd/verify", "--binary", str(executable), "--fixture", str(ROOT / "tests/fake_keyshot.py")], cwd=ROOT, check=True)
         print("PASS extracted setup launchers and Go runtime package")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except FileNotFoundError as error:
+        raise SystemExit(str(error)) from error
