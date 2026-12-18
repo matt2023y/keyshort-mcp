@@ -45,9 +45,19 @@ Windows 端使用 KeyShot 自带的 Python 和 lux 模块，无需额外安装 P
 
 选择菜单 1，或者直接执行：
 
+第一步，设置当前进程的执行策略。
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+```
+
+第二步，在同一个 PowerShell 窗口安装。
+
 ```powershell
 .\keyshot.ps1 install
 ```
+
+执行策略设置仅在当前 PowerShell 进程内生效。
 
 安装程序在当前用户目录下创建或复用以下文件：
 

@@ -1,5 +1,10 @@
 # 变更记录
 
+## Windows PowerShell 安装命令
+
+- 安装和重装指导补充当前进程范围的 Set-ExecutionPolicy Bypass 命令，随后执行 keyshot.ps1 install。
+- 两条安装命令分别使用独立 PowerShell 代码块，按执行顺序展示，便于逐条复制。
+
 ## 构建工具路径兼容
 
 - 修复 macOS 的 Conda 或非登录终端 PATH 缺少 Homebrew 时 Go/UPX 无法启动的问题。Makefile 和 Python 打包校验兼容常用安装路径，支持显式工具路径并给出清晰的缺失提示。

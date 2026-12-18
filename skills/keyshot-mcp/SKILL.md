@@ -32,14 +32,21 @@ description: 安装、配对和诊断 KeyShot Studio 2025 的 MCP 桥接，使�
 
    默认端口 47831，idle 0 表示不自动退出。重装相同配对时复用原令牌与既有配对参数。若已有同名 ZIP，使用新文件名。生成的私有 ZIP 仅包含 keyshot.ps1、keyshot_bridge.py、pair.json。将 ZIP 下载链接或实际文件位置交付用户。私有包包含令牌，仅交付可信的目标用户和电脑。
 2. **在 Windows 解压**。将私有 ZIP 复制到 KeyShot 所在的 Windows 电脑，完整解压到明确位置（例如 `C:\KeyShot-MCP-Setup`）。在旧安装升级时，保存当前场景，等待任务空闲，通过旧私有包的 PowerShell 管理入口或已安装 Go 客户端请求正常停止旧桥接。
-3. **在 Windows 安装或重装桥接**。打开 PowerShell，使用实际解压路径进入目录，再执行安装命令。例如：
+3. **在 Windows 安装或重装桥接**。在解压目录打开 PowerShell。若需切换目录，使用实际路径执行 Set-Location。以下两条命令必须按顺序分别使用两个独立的 PowerShell 代码块展示，方便用户逐条复制执行。
+
+   第一步，设置当前进程的执行策略。
 
    ```powershell
-   Set-Location 'C:\KeyShot-MCP-Setup'
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+   ```
+
+   第二步，保持同一个 PowerShell 窗口，执行安装。
+
+   ```powershell
    .\keyshot.ps1 install
    ```
 
-   也可以运行 `.\keyshot.ps1` 后选择菜单 1。脚本创建或复用 `%USERPROFILE%\.config\keyshot-mcp\lan.json`，将桥接安装到 `%USERPROFILE%\.config\keyshot-mcp\keyshot_bridge.py`。已有配对匹配时保留配置及允许目录和空闲设置，脚本变化时备份旧文件。配对冲突按下面的重新配对流程处理。若 PowerShell 执行受限，按系统或组织的签名策略处理。
+   首次安装、重装及重新配对的交付步骤均包含上述两条完整命令，进入实际解压目录后在同一个 PowerShell 窗口执行。Process 作用域仅在当前 PowerShell 进程内生效，关闭窗口后恢复。仅运行可信的本项目脚本。若组织组策略限制执行，则按实际报错处理。也可以运行 `.\keyshot.ps1` 后选择菜单 1。脚本创建或复用 `%USERPROFILE%\.config\keyshot-mcp\lan.json`，将桥接安装到 `%USERPROFILE%\.config\keyshot-mcp\keyshot_bridge.py`。已有配对匹配时保留配置及允许目录和空闲设置，脚本变化时备份旧文件。配对冲突按下面的重新配对流程处理。
 4. **在 Windows KeyShot 中运行脚本**。打开 KeyShot Studio 2025 的 **Window → Scripting Console → Scripts**，加载安装提示中给出的实际绝对路径（例如 `C:\Users\用户名\.config\keyshot-mcp\keyshot_bridge.py`），选中后点击 Run。向用户提供已知的完整路径，未知账户名时以安装输出为准。重装也要重新加载文件并执行这一步。确认控制台输出 ready、正确监听地址和 lan.json 路径。看到 Background mode 后可关闭脚本控制台，并保持 KeyShot 主程序打开。退出 KeyShot 后再次使用时需重新运行脚本。
 5. **更新现有 MCP 的目标地址并验证**。若配置中已是目标地址，直接使用现有 MCP 验证。目标变化时在控制端使用实际 IP 和端口执行：
 

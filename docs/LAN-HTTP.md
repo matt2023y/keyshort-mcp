@@ -34,7 +34,21 @@ python3 scripts/lan-http.py pack --host 192.168.1.20
 .\keyshot.ps1
 ```
 
-菜单提供安装/更新、诊断、防火墙放行、冲突修复、停止桥接和撤销防火墙规则。安装时可直接执行 `.\keyshot.ps1 install`。其余操作也可传入对应的英文模式，适合自动化调用。防火墙修改需在管理员 PowerShell 中执行。
+菜单提供安装/更新、诊断、防火墙放行、冲突修复、停止桥接和撤销防火墙规则。安装时在同一个 PowerShell 窗口执行以下命令（执行策略设置仅对当前进程生效）。
+
+第一步，设置当前进程的执行策略。
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+```
+
+第二步，在同一个 PowerShell 窗口安装。
+
+```powershell
+.\keyshot.ps1 install
+```
+
+其余操作也可传入对应的英文模式，适合自动化调用。防火墙修改需在管理员 PowerShell 中执行。
 
 ## 3. 从控制端验证
 
