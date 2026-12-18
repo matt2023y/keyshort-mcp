@@ -5,27 +5,66 @@ description: 安装、配对和诊断 KeyShot Studio 2025 的 MCP 桥接，使�
 
 # KeyShot MCP
 
-## 安装与连接
+## 配置 KeyShot 桥接
 
-先从用户描述和现有配置判断客户端与 KeyShot 是否同机。缺少这个信息时先询问。确认 KeyShot 版本、系统、目标 CPU，按运行 MCP 服务的机器选择发行包。使用本技能随附的项目或插件根目录（本文件上两级）。
+本技能面向已经安装 Skill 和 Go MCP Server 的用户。用户说“配置 KeyShot”“安装 KeyShot”“重装 KeyShot 插件”时，默认配置或更新 KeyShot 内的 Python 桥接，沿用当前注册的 MCP Server、可执行文件及用户配置。无需选择 Go 发行包、解压 Go 包、执行 setup、重新编译、初始化或注册 MCP Server。仅在用户明确要求安装/更新 MCP Server 本身时，另行处理服务端安装。
 
-| 发行包后缀 | 目标平台 |
-| --- | --- |
-| darwin-arm64 | macOS Apple Silicon（M 系列） |
-| darwin-amd64 | macOS Intel |
-| windows-amd64 | Windows Intel/AMD 64 位 |
-| linux-amd64 | Linux Intel/AMD 64 位控制端 |
-| linux-arm64 | Linux ARM64 控制端 |
+先从已有配置和用户描述判断 KeyShot 与 MCP Server 是否同机，确认 KeyShot 版本、目标系统。异机连接时核对 Windows 地址、控制端实际来源 IPv4、端口及现有配对信息。优先复用已确认的参数。使用本技能随附的项目或插件根目录（本文件上两级）。在该目录寻找桥接和配对工具。不要回显令牌。
 
-- 解压版在包根目录运行 `sh ./scripts/setup.sh`（macOS/Linux）或 `scripts\setup.cmd`（Windows）。源码版执行 `make setup`。初始化后使用生成的 `.mcp.json` 注册 MCP。默认用户配置为 `~/.config/keyshot-mcp/config.json`，保留现有配置，不回显 token。
-- 同机在 KeyShot 脚本控制台运行发行包的 bridge/keyshot_bridge.py，源码版先执行 make bridge-script 生成 dist/keyshot_bridge.py。系统 Python 不能加载 KeyShot 的 lux。
-- 异机先确认可信私网、目标 IPv4 和来源网卡。在包根目录运行 `python3 scripts/lan-http.py pack --host <Windows IPv4>`，需要时附加 `--client`、`--port`、`--idle`、`--output`，默认生成 `.local/KeyShot-LAN.zip`，端口 47831，空闲退出关闭。私有包仅交付给目标用户。Windows 解压后在 PowerShell 执行 `.\keyshot.ps1 install`（或菜单 1），再在 KeyShot 中运行安装提示中的 keyshot_bridge.py。Windows 优先读取已有 lan.json，否则使用 config.json；KEYSHOT_MCP_CONFIG 可显式覆盖。
-- 局域网包生成后，在 Windows 启动桥接，控制端运行 `python3 scripts/lan-http.py connect --host <Windows IPv4>`，认证成功后保存目标地址。防火墙放行与修复需在确认具体规则后通过管理员 PowerShell 执行 keyshot.ps1 对应模式。
-- 优先调用 keyshot_status，再用 keyshot_get_scene 限制一个节点验证脚本线程。工具列表缺失时检查注册和客户端重新加载情况，必要时使用 Go doctor。CLI 成功仅证明独立客户端可连接。
+**首次配置、重装、升级和重新配对都应提供完整的编号步骤。** 根据所选连接方式，写清每一步在什么电脑上执行、下载或复制哪个文件、解压位置、终端命令、KeyShot 控制台的实际脚本位置及最后的验证。已经处理过的步骤可注明完成，仍应将本次所需的完整桥接操作顺序交付用户。实际路径和 IP 使用当前任务的已知值。可以直接执行的操作自行完成，需用户在目标 KeyShot 电脑上完成的操作单独明确。
+
+用户明确要求 dry run 时，按以下流程模拟操作、给出完整步骤和预期输出，标明未执行的操作。收到实际打包或配置指令后，执行对应步骤。
+
+### 本机配置或重装（Windows / macOS）
+
+1. **先提供桥接脚本**。每次本机配置或重装，先自行准备可以直接在 KeyShot 中运行的单文件 `keyshot_bridge.py`，确认文件存在，再在回复开头提供可点击的下载链接和实际绝对路径。如果已安装插件带有 `bridge/keyshot_bridge.py`，可直接提供该文件或复制到用户方便打开的位置。如果当前 Skill 指向源码项目，自行执行 `python3 scripts/lan-http.py background`（Windows 可使用 `python` 或 `py -3`）或 `make bridge-script`，生成 `dist/keyshot_bridge.py` 后交付。使用这个实际文件给出后续加载步骤，用户无需自行查找、生成或打包脚本。dry run 中只链接实际存在的脚本，并标明模拟操作。
+2. **核对现有配置**。读取当前 MCP Server 使用的配置路径（默认 `~/.config/keyshot-mcp/config.json`），确认客户端 bridgeUrl 为 `http://127.0.0.1:47831` 或实际本机端口，桥接 bridgeHost 为 127.0.0.1 或未配置，bridgePort 与地址一致。如果原来使用局域网连接，备份并将客户端地址改回本机回环地址，保留密钥、允许目录和其他设置。Windows 存在旧 lan.json 时，统一脚本优先读取它；切换本机模式前需正常停止旧桥接，备份并重命名旧 lan.json，或让 KeyShot 进程通过 KEYSHOT_MCP_CONFIG 明确选择本机 config.json。核对 MCP 环境变量覆盖。首次运行桥接可生成缺失的本机配置。
+3. **在 KeyShot 中运行脚本**。保存当前场景，重装时等旧任务完成并通过已安装 Go 客户端的 stop 命令正常停止旧桥接。打开 KeyShot Studio 的 **Window → Scripting Console → Scripts**，加载步骤 1 的实际 Python 文件，选中后点击 Run。重装时重新加载新版文件。确认输出中的配置路径、监听地址和 ready 提示。Windows 显示 Background mode 后可关闭控制台，保持 KeyShot 主程序打开；macOS 或显式前台模式下保留控制台。
+4. **验证连接**。通过现有 MCP 调用 `keyshot_status` 和 `keyshot_get_scene`（limit=1）。必要时使用当前已安装的 Go 二进制执行 doctor 子命令，报告实际场景读取情况。Windows 后台模式确认 dispatchMode=windows-timer、空闲时 timerTicks 持续增长。若客户端连接参数通过环境变量覆盖且发生变化，重新加载现有 MCP 连接即可。同机回环连接无需局域网私有包或防火墙放行。
+
+### 异机配置或重装（Windows KeyShot）
+
+1. **生成 Windows 桥接安装包**。控制端使用当前已安装 MCP Server 的配置与令牌，在项目或插件根目录运行下列命令，将示例地址换成实际地址和输出文件路径。控制端的配对工具使用 Python 3.9+ 标准库；Windows 控制端可使用 `python` 或 `py -3`。
+
+   ```sh
+   python3 scripts/lan-http.py pack --host 192.168.1.20 --client 192.168.1.21 --port 47831 --idle 0 --output KeyShot-LAN.zip
+   ```
+
+   默认端口 47831，idle 0 表示不自动退出。重装相同配对时复用原令牌与既有配对参数。若已有同名 ZIP，使用新文件名。生成的私有 ZIP 仅包含 keyshot.ps1、keyshot_bridge.py、pair.json。将 ZIP 下载链接或实际文件位置交付用户。私有包包含令牌，仅交付可信的目标用户和电脑。
+2. **在 Windows 解压**。将私有 ZIP 复制到 KeyShot 所在的 Windows 电脑，完整解压到明确位置（例如 `C:\KeyShot-MCP-Setup`）。在旧安装升级时，保存当前场景，等待任务空闲，通过旧私有包的 PowerShell 管理入口或已安装 Go 客户端请求正常停止旧桥接。
+3. **在 Windows 安装或重装桥接**。打开 PowerShell，使用实际解压路径进入目录，再执行安装命令。例如：
+
+   ```powershell
+   Set-Location 'C:\KeyShot-MCP-Setup'
+   .\keyshot.ps1 install
+   ```
+
+   也可以运行 `.\keyshot.ps1` 后选择菜单 1。脚本创建或复用 `%USERPROFILE%\.config\keyshot-mcp\lan.json`，将桥接安装到 `%USERPROFILE%\.config\keyshot-mcp\keyshot_bridge.py`。已有配对匹配时保留配置及允许目录和空闲设置，脚本变化时备份旧文件。配对冲突按下面的重新配对流程处理。若 PowerShell 执行受限，按系统或组织的签名策略处理。
+4. **在 Windows KeyShot 中运行脚本**。打开 KeyShot Studio 2025 的 **Window → Scripting Console → Scripts**，加载安装提示中给出的实际绝对路径（例如 `C:\Users\用户名\.config\keyshot-mcp\keyshot_bridge.py`），选中后点击 Run。向用户提供已知的完整路径，未知账户名时以安装输出为准。重装也要重新加载文件并执行这一步。确认控制台输出 ready、正确监听地址和 lan.json 路径。看到 Background mode 后可关闭脚本控制台，并保持 KeyShot 主程序打开。退出 KeyShot 后再次使用时需重新运行脚本。
+5. **更新现有 MCP 的目标地址并验证**。若配置中已是目标地址，直接使用现有 MCP 验证。目标变化时在控制端使用实际 IP 和端口执行：
+
+   ```sh
+   python3 scripts/lan-http.py connect --host 192.168.1.20 --port 47831
+   ```
+
+   认证成功后保存 bridgeUrl；如有环境变量覆盖或运行中连接缓存，刷新现有 MCP 连接使参数生效。通过已安装 MCP 调用 `keyshot_status` 和 `keyshot_get_scene`（limit=1），必要时执行已安装 Go 客户端的 doctor。确认目标主机、场景读取、后台状态和持续心跳。连接验证成功即完成配置。只有实际网络连接失败时才进入下文的网络排障流程。导入与输出路径均为 Windows 上已有的绝对路径。
+
+### 重装与重新配对
+
+- 普通重装：同机执行上述本机 1–4 步，异机执行上述异机 1–5 步。原 Go MCP Server 已安装，继续沿用。已配对的 Windows 也可以直接复制新版单文件桥接进行升级，但交付用户的操作步骤仍需写清下载/保存位置、停止旧任务、KeyShot 控制台重新加载并运行、最终连接验证。
+- 地址、端口或令牌变化时：先保存场景，等原生任务完成，使用旧私有包内 `.\keyshot.ps1 stop` 正常停止桥接。确认停止后按需使用旧包 `.\keyshot.ps1 undo` 恢复旧规则。备份并重命名旧 lan.json，使用新的私有 ZIP，依次解压、执行 `.\keyshot.ps1 install`、在 KeyShot 控制台加载并运行安装后的脚本，最后更新现有 MCP 的连接地址并验证。保留或合并原有允许目录等用户配置。
+- 显示 already running 时检查旧会话状态；需要重新加载同版本脚本时先正常停止，再运行已安装的新版脚本。忙碌时等待原生任务结束。
 
 ## 排障
 
-检查脚本输出、监听 IP、空闲退出、来源 IP 和认证。401 检查配对，超时先执行 keyshot.ps1 diagnose 核对网络类型和阻止规则。仅在授权下执行防火墙变更。失败后读回实际规则，不凭输出末行判断，不关闭整个防火墙。窗口无响应先用 keyshot.ps1 stop 或客户端 stop，避免丢失未保存场景。
+安装、重装和升级的正常步骤以启动桥接、直接验证 MCP 连接为准。防火墙检查仅在网络连接实际失败时引导执行，正常安装流程及成功的 dry run 中不列防火墙检查或放行作为操作步骤。
+
+### 网络不通时
+
+1. 从控制端检查目标地址、端口、来源网卡和连接重试结果。核对 KeyShot 是否已运行桥接及本机监听、心跳状态。HTTP 401 优先核对配对，不修改防火墙。
+2. 如果 Windows 桥接已启动但 TCP 连接失败或持续超时，引导用户在私有包解压目录打开 PowerShell，执行 `.\keyshot.ps1 diagnose`，核对网络类型、监听进程和防火墙规则。
+3. 诊断确认需要放行时，使用管理员 PowerShell 执行 `.\keyshot.ps1 allow`。明确存在受支持的本地 TCP 阻止规则且获准修改时，执行 `.\keyshot.ps1 repair`。修改后读回实际规则，再验证连接。撤销使用 `.\keyshot.ps1 undo`。
+4. 连接恢复后重新调用 keyshot_status 和 keyshot_get_scene，确认场景读取及心跳。窗口无响应时先尝试 keyshot.ps1 stop 或客户端 stop，避免丢失未保存场景。
 
 - 新版客户端自动重试临时连接失败和任务查询超时，单次请求最多尝试 4 次。提交请求在建立连接前失败时可重试；若响应丢失或已返回任务 ID，优先查询已有任务，避免重复导入、修改或渲染。连续超时后根据本机心跳和 TCP 连接情况定位故障。
 
