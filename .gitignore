@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.local/
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+
+# Machine-local paths and private Windows pairing data
+/.mcp.json
+pair.json
+lan.json
+KeyShot-LAN*.zip

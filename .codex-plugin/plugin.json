@@ -1,0 +1,26 @@
+{
+  "name": "keyshort-mcp-go",
+  "version": "0.2.0",
+  "description": "通过 MCP 操作 KeyShot Studio 2025 场景、材质、相机、环境与图像渲染",
+  "author": {
+    "name": "Local developer"
+  },
+  "interface": {
+    "displayName": "KeyShot 2025 MCP",
+    "shortDescription": "控制 KeyShot 场景与渲染任务",
+    "longDescription": "连接 KeyShot Studio 2025 内部脚本桥接，提供场景读写、材质赋予、相机调整、环境控制和异步渲染任务查询。需要 KeyShot Scripting 功能。",
+    "developerName": "Local developer",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "检查 KeyShot 连接并查看当前场景",
+      "列出当前场景的相机和材质",
+      "渲染当前场景并查询渲染结果"
+    ]
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}
