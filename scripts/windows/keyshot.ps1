@@ -1,4 +1,5 @@
-param([ValidateSet('menu','install','diagnose','allow','repair','undo','stop')][string]$Mode='menu')
+param([ValidateSet('menu','install','diagnose','allow','repair','undo','stop','crash')][string]$Mode='menu',
+      [ValidateRange(1,1440)][int]$LookbackMinutes=60)
 $ErrorActionPreference = 'Stop'
 $base = Join-Path $HOME '.config/keyshot-mcp'
 $configFile = Join-Path $base 'lan.json'
@@ -159,9 +160,167 @@ function Invoke-Firewall([string]$Mode) {
     Write-Host 'Block exception verified. Run the client connection check.'
 }
 
+function Read-DiagnosticRecord([string]$Path) {
+    try {
+        if ((Get-Item -LiteralPath $Path -ErrorAction Stop).Length -gt 262144) {return $null}
+        return (Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json)
+    } catch {return $null}
+}
+
+function Protect-DiagnosticText([string]$Text, $Secrets, [int]$Limit=2048) {
+    foreach ($secret in $Secrets) {
+        if ($secret) {$Text = $Text.Replace([string]$secret,'[redacted]')}
+    }
+    if ($Text.Length -gt $Limit) {$Text = $Text.Substring(0,$Limit)}
+    return $Text
+}
+
+function Get-NativeLogEvidence($Secrets) {
+    $roots = @($env:LOCALAPPDATA,$env:ALLUSERSPROFILE,$env:ProgramData) | Where-Object {$_} | Select-Object -Unique
+    $seen = @{}
+    foreach ($root in $roots) {
+        foreach ($folder in 'KeyShot','KeyShot Studio') {
+            foreach ($relative in 'KeyShot.log','logs/KeyShot.log') {
+                $path = Join-Path (Join-Path (Join-Path $root 'Luxion') $folder) $relative
+                if ($seen.ContainsKey($path) -or !(Test-Path -LiteralPath $path -PathType Leaf)) {continue}
+                $seen[$path] = $true
+                $stream = $null
+                try {
+                    $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+                    $amount = [int][Math]::Min(65536,$stream.Length)
+                    [void]$stream.Seek(-$amount,[IO.SeekOrigin]::End)
+                    $buffer = New-Object byte[] $amount
+                    $read = $stream.Read($buffer,0,$amount)
+                    $text = [Text.Encoding]::UTF8.GetString($buffer,0,$read)
+                    $lines = @($text -split "`r?`n" | Where-Object {$_ -match '(?i)error|fatal|failed|failure|exception|unsupported|warning|crash|wglMakeCurrent|CUDA|OptiX|DXGI_ERROR|OpenGL|NURBS|device (lost|removed|hung)|access violation|0xc0000005'} | Select-Object -Last 20 | ForEach-Object {Protect-DiagnosticText $_ $Secrets 512})
+                    [pscustomobject]@{path=$path;modifiedAt=(Get-Item -LiteralPath $path).LastWriteTimeUtc.ToString('o');tailLines=$lines}
+                } catch {
+                    [pscustomobject]@{path=$path;readError=$_.Exception.GetType().Name}
+                } finally {if ($stream) {$stream.Dispose()}}
+            }
+        }
+    }
+}
+
+function Get-DiagnosticEvents($Since, $Secrets, [string]$LogName) {
+    try {
+        if ($LogName -eq 'Application') {
+            $filter = @{LogName='Application';Id=@(1000,1001,1002);StartTime=$Since}
+        } else {
+            $filter = @{LogName='System';Level=@(1,2,3);StartTime=$Since}
+        }
+        $events = @(Get-WinEvent -FilterHashtable $filter -MaxEvents 200 -ErrorAction Stop)
+        $results = @()
+        foreach ($event in $events) {
+            try {$message = [string]$event.Message} catch {$message = ''}
+            if ($LogName -eq 'Application' -and $message -notmatch '(?i)keyshot(?: studio)?(?:\.exe)?') {continue}
+            if ($LogName -eq 'System' -and $event.ProviderName -notmatch '(?i)^(Display|nvlddmkm|amdkmdag|amdwddmg|igfx.*|Intel.*Graphics.*|Microsoft-Windows-DxgKrnl)$' -and $message -notmatch '(?i)display driver.*(reset|recover|respond)|gpu.*(device removed|device lost|reset)') {continue}
+            $results += [pscustomobject]@{id=$event.Id;provider=$event.ProviderName;time=$event.TimeCreated.ToUniversalTime().ToString('o');recordId=$event.RecordId;message=(Protect-DiagnosticText $message $Secrets)}
+            if ($results.Count -ge 20) {break}
+        }
+        return @{events=$results;available=$true}
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {return @{events=@();available=$true}}
+        return @{events=@();available=$false;error=$_.Exception.GetType().Name}
+    }
+}
+
+function Get-CrashDumpMetadata($Since) {
+    if (!$env:LOCALAPPDATA) {return}
+    $luxion = Join-Path $env:LOCALAPPDATA 'Luxion'
+    if (!(Test-Path -LiteralPath $luxion -PathType Container)) {return}
+    foreach ($folder in @(Get-ChildItem -LiteralPath $luxion -Directory -Filter 'Crashpad*' -ErrorAction SilentlyContinue)) {
+        Get-ChildItem -LiteralPath $folder.FullName -Filter '*.dmp' -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object {$_.LastWriteTime -ge $Since} | Sort-Object LastWriteTime -Descending | Select-Object -First 10 |
+            ForEach-Object {[pscustomobject]@{path=$_.FullName;bytes=$_.Length;modifiedAt=$_.LastWriteTimeUtc.ToString('o')}}
+    }
+}
+
+function Get-NativeFindings($LogTails, $ApplicationEvents, $DriverEvents) {
+    $patterns = [ordered]@{
+        gpuMemory='CUDA_ERROR_OUT_OF_MEMORY|OPTIX_ERROR_MEMORY_ALLOCATION_FAILED|GL_OUT_OF_MEMORY|(?:GPU|VRAM|device).{0,60}out of memory|out of (?:GPU|device|video) memory'
+        gpuDriverReset='DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)|(?:GPU|device|display driver).{0,60}(?:lost|removed|hung|reset|stopped responding)|CUDA_ERROR_LAUNCH_TIMEOUT|\bTDR\b'
+        graphicsContext='wglMakeCurrent|glXMakeCurrent|CGLSetCurrentContext|(?:OpenGL|graphics|GL) context.{0,60}(?:failed|invalid|lost|error|failure)'
+        gpuCompute='CUDA_ERROR_|OPTIX_ERROR_|(?:CUDA|OptiX).{0,50}(?:error|failed|failure|exception|unsupported)'
+        gpuDriverModule='\b(?:nvoglv64|nvlddmkm|nvcuda|nvwgf2umx|igd12um64xeh|ig9icd64|igxelpicd64|atio6axx|amdkmdag|amdxx64)\b'
+        gpuUnsupportedGeometry='NURBS.{0,100}(?:not supported|unsupported|GPU render|GPU mode|no triangle)|GPU.{0,100}NURBS'
+        nativeCrash='access violation|0xc0000005|segmentation fault|fatal exception|stack overflow|0xc0000409'
+    }
+    $evidence = @()
+    foreach ($file in $LogTails) {
+        foreach ($line in $file.tailLines) {$evidence += [pscustomobject]@{source='nativeLogTail';text=$line}}
+    }
+    foreach ($event in @($ApplicationEvents.events) + @($DriverEvents.events)) {
+        $evidence += [pscustomobject]@{source='windowsEvent';text="$($event.provider): $($event.message)"}
+    }
+    foreach ($category in $patterns.Keys) {
+        $found = $evidence | Where-Object {$_.text -match $patterns[$category]} | Select-Object -First 1
+        if ($found) {[pscustomobject]@{category=$category;source=$found.source;evidence=(Protect-DiagnosticText $found.text @() 512)}}
+    }
+}
+
+function Invoke-CrashReport {
+    # Read these diagnostic snapshots directly, even when KeyShot is no longer running.
+    $sessions = @()
+    $secrets = @()
+    $since = (Get-Date).AddMinutes(-$LookbackMinutes)
+    $configPaths = @((Join-Path $base 'lan.json'),(Join-Path $base 'config.json'))
+    if ($env:KEYSHOT_MCP_CONFIG) {
+        $explicit = Resolve-Path -LiteralPath $env:KEYSHOT_MCP_CONFIG -ErrorAction SilentlyContinue
+        if ($explicit) {$configPaths += $explicit.ProviderPath}
+    }
+    foreach ($path in ($configPaths | Select-Object -Unique)) {
+        $stem = [IO.Path]::GetFileNameWithoutExtension($path)
+        $cfg = Read-DiagnosticRecord $path
+        if ($cfg) {$secrets += @($cfg.token,$cfg.mcpToken)}
+        $heartbeat = Read-DiagnosticRecord ([IO.Path]::ChangeExtension($path,'.status.json'))
+        $journal = Read-DiagnosticRecord ([IO.Path]::ChangeExtension($path,'.job.json'))
+        $previous = Read-DiagnosticRecord ([IO.Path]::ChangeExtension($path,'.interrupted.json'))
+        if (!$heartbeat -and !$journal -and !$previous) {continue}
+        $ownerPid = if ($journal) {[int]$journal.pid} elseif ($heartbeat) {[int]$heartbeat.pid} else {0}
+        $state = 'unknown'
+        $processStartedAt = $null
+        if ($ownerPid -gt 0) {
+            try {
+                $process = Get-Process -Id $ownerPid -ErrorAction Stop
+                $state = if ($process.ProcessName -like 'keyshot*') {'running'} else {'differentProcess'}
+                $processStartedAt = $process.StartTime.ToUniversalTime().ToString('o')
+                $sessionStartedAt = if ($journal) {$journal.sessionStartedAt} else {$heartbeat.sessionStartedAt}
+                if ($sessionStartedAt -and $state -eq 'running' -and $process.StartTime -gt [DateTimeOffset]::FromUnixTimeSeconds([long]$sessionStartedAt).LocalDateTime.AddSeconds(5)) {$state = 'differentProcess'}
+            } catch {
+                if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') {$state = 'notFound'}
+            }
+        }
+        $ageSeconds = if ($heartbeat -and $heartbeat.updatedAt) {[Math]::Round(([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000) - [double]$heartbeat.updatedAt,1)} else {$null}
+        $assessment = if ($journal -and $journal.job.status -eq 'running' -and $state -in 'notFound','differentProcess') {'unconfirmedJobAfterProcessExit'} elseif ($heartbeat -and $heartbeat.stopping) {'bridgeStopped'} elseif ($state -eq 'running' -and $ageSeconds -gt 10) {'staleHeartbeatWhileProcessExists'} elseif ($state -eq 'running') {'processExists'} else {'processStateUncertain'}
+        $sessions += [pscustomobject]@{configuration=$stem;configurationPath=$path;processId=$ownerPid;processState=$state;processStartedAt=$processStartedAt;heartbeatAgeSeconds=$ageSeconds;assessment=$assessment;heartbeat=$heartbeat;jobJournal=$journal;previousInterruptedJob=$previous}
+    }
+    $logTails = @(Get-NativeLogEvidence $secrets)
+    $applicationEvents = Get-DiagnosticEvents $since $secrets 'Application'
+    $driverEvents = Get-DiagnosticEvents $since $secrets 'System'
+    $report = [ordered]@{collectedAt=[DateTimeOffset]::UtcNow.ToString('o');eventsSince=$since.ToUniversalTime().ToString('o');sessions=$sessions;
+        nativeLogTails=$logTails;applicationEvents=$applicationEvents;displayDriverEvents=$driverEvents;
+        nativeFindings=@(Get-NativeFindings $logTails $applicationEvents $driverEvents);
+        crashDumps=@(Get-CrashDumpMetadata $since | Select-Object -First 10)}
+    [void][IO.Directory]::CreateDirectory($base)
+    $outputPath = Join-Path $base 'last-crash-report.json'
+    $temporary = Join-Path $base ([guid]::NewGuid().ToString() + '.tmp')
+    $backup = "$temporary.previous"
+    try {
+        [IO.File]::WriteAllText($temporary,($report | ConvertTo-Json -Depth 25),$utf8)
+        if ([IO.File]::Exists($outputPath)) {[IO.File]::Replace($temporary,$outputPath,$backup)} else {[IO.File]::Move($temporary,$outputPath)}
+    } finally {
+        [IO.File]::Delete($temporary)
+        [IO.File]::Delete($backup)
+    }
+    Write-Host "Crash diagnostics: $outputPath"
+    $report | ConvertTo-Json -Depth 25
+}
+
 function Invoke-Mode([string]$Mode) {
     switch ($Mode) {
         'install' {Install-Pair}
+        'crash' {Invoke-CrashReport}
         'stop' {
             if (!(Test-Path $configFile)) {throw 'Missing LAN config.'}
             [IO.File]::WriteAllText((Join-Path $base 'lan.stop'),'', $utf8)
@@ -183,6 +342,7 @@ try {
         '4' = 'repair'
         '5' = 'stop'
         '6' = 'undo'
+        '7' = 'crash'
     }
     while ($true) {
         Write-Host ''
@@ -193,6 +353,7 @@ try {
         Write-Host '4. Repair conflicting rule (administrator)'
         Write-Host '5. Stop bridge'
         Write-Host '6. Undo firewall changes (administrator)'
+        Write-Host '7. Collect KeyShot crash / GPU diagnostics'
         Write-Host '0. Exit'
         $choice = Read-Host 'Choose an action'
         if ($choice -eq '0' -or $null -eq $choice) {break}

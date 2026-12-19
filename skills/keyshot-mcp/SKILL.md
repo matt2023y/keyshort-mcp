@@ -78,6 +78,12 @@ description: 安装、配对和诊断 KeyShot Studio 2025 的 MCP 桥接，使�
 - 新版桥接状态包含 `dispatchState`、`dispatchAgeSeconds`、`activeJob` 和 `stopReason`。HTTP 正常且 dispatchState=stalled 表示没有正在运行的任务，但界面调度已至少 5 秒未推进。dispatchState=busy 表示存在原生操作，长时间渲染时可能出现。空闲且定时消息停滞时，在可响应的 KeyShot 界面重新运行新版脚本，可重新注册定时器并保留任务队列。
 - HTTP 失联时检查 KeyShot 主机的 `%USERPROFILE%\.config\keyshot-mcp\lan.status.json`（同机配置使用 config.status.json），比较 updatedAt、timerTicks 和 activeJob。心跳文件也停止更新时，检查进程是否存活以及原生渲染或图形上下文是否卡住。若整个进程无法执行 Python，需先恢复 KeyShot；保留场景并在恢复后验证连接和任务状态。
 
+### 原生错误诊断
+
+- 普通 MCP 操作出错时读取返回的 `job`（包含 `errorType`、`errorTrace`、`diagnostics` 等字段）；异步渲染通过 `keyshot_get_job` 读取相同信息。`nativeLogLines` 是任务执行期间新增的 KeyShot 错误或警告日志，`possibleDialogs` 是 Windows 可读取的疑似对话框信息，两者属于诊断证据。
+- 若任务仍在运行或调度停滞，先查询 `keyshot_status` 和已有任务，结合本机状态文件与 KeyShot 原生日志判断错误。检查 `nativeFindings` 与 `renderEngine`，发生进程退出时使用保留的 `.job.json`/`.interrupted.json`，Windows 运行新版 `.\keyshot.ps1 crash` 并读取 `%USERPROFILE%\.config\keyshot-mcp\last-crash-report.json`，汇总任务、应用崩溃/显卡驱动事件与转储元数据。日志路径见 [KeyShot 官方说明](https://support.keyshot.com/en/knowledge-base/keyshot-file-paths)。自绘弹窗及整个进程的崩溃可能无法返回具体内容。
+- 原生错误或读回不符时重新读取场景，确认是否已有部分修改，再决定修复方式。不要自动关闭错误或确认弹窗，也不要盲目重试原生操作。
+
 ## 场景操作
 
 先记录当前场景、未保存状态和节点 ID。文件使用 KeyShot 主机 allowedRoots 内的绝对路径。跨机文件需先确认目标端可见，工具不会自动传输。需要替换未保存场景或覆盖输出时先确认授权。编辑后读回结果。渲染返回任务 ID 后用 keyshot_get_job 观察终态，确认输出路径和字节数。请求超时先查任务和现场，避免重复导入或渲染。长任务在原生调用返回前可能无法停止。
@@ -89,7 +95,7 @@ description: 安装、配对和诊断 KeyShot Studio 2025 的 MCP 桥接，使�
 - 导入后、切换 GPU 模式前以及正式 GPU 渲染前，读取 `keyshot_get_scene` 的 info.triangles、info.nurbs、info.objects 和树节点，核对预期零件与网格。有 NURBS 且 triangles=0 时，先完成网格转换再切换 GPU。对于混合几何场景，整体三角形计数大于零仍需检查每个参与渲染的零件，确保其几何与 GPU 模式兼容。导入后检查实际姿态、落地和材质。确认几何兼容后，用小尺寸 GPU 预览确认无缺件、破面或明显多边形棱角，再提交正式输出。
 - 切换 CPU/GPU 模式后，如果发生模型报错、窗口卡顿或 MCP 超时，先检查 KeyShot 显示的具体错误和场景几何类型。脚本桥接在 KeyShot 进程内部，Windows 后台模式依赖 GUI 线程的定时消息处理，原生渲染或图形上下文异常可能使任务停滞甚至 HTTP 响应超时。不能仅凭超时认定脚本已退出。
 - 用 `keyshot_status` 检查 HTTP、stopping、jobs、dispatchMode 和 timerTicks；在空闲时隔一小段时间观察 timerTicks 是否继续增长。任务进行中定时计数暂停可能属于正常情况。有已返回的 job ID 时先查询 `keyshot_get_job`。连接恢复后先读场景，确认导入或修改是否已经发生，再决定是否重试。若端口可连接但 HTTP 也超时，检查 KeyShot 的日志和报错、原生操作状态与桥接控制台。必要时使用已支持的 stop 命令正常停止，再在 KeyShot 中运行桥接脚本。KeyShot 重启后需重新启动桥接，旧任务 ID 可能失效，重新获取场景节点。保留未保存场景和已有输出。
-- 在一次台灯实测中，导入结果为 9 个对象、27 个 NURBS 面和 0 个三角形，切换 GPU 后出现模型报错及桥接超时。日志发现 wglMakeCurrent() failed。日志证明存在图形上下文异常，但无法单独确定超时的具体内部原因。当前 MCP 场景接口不能直接证明 GPU 模式已启用，需结合 KeyShot 界面或可用渲染模式信息确认，不能凭导入成功声称 GPU 渲染成功。
+- 在一次台灯实测中，导入结果为 9 个对象、27 个 NURBS 面和 0 个三角形，切换 GPU 后出现模型报错及桥接超时。日志发现 wglMakeCurrent() failed。日志证明存在图形上下文异常，但无法单独确定超时的具体内部原因。新版 `keyshot_get_scene` 在 `lux.getRenderEngine()` 可用时返回 `renderEngine.mode`，渲染任务的 context 也保留实际引擎。旧版 API 返回 unknown 时结合 KeyShot 界面确认。
 
 ## 渲染前检查模型方向
 

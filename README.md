@@ -80,6 +80,28 @@ Python 桥接是单文件脚本，只使用 Python 标准库和 KeyShot 自带�
 
 非渲染操作默认等待最多 30 秒。Go 客户端对临时网络故障自动重试，单次 HTTP 请求最多尝试 4 次，退避间隔为 250、500、1000 毫秒。提交任务仅在连接建立前失败时自动重试，任务已提交后继续查询原任务 ID。超时会尝试取消尚未执行的任务；已运行任务可能继续完成。提交响应丢失时先检查任务或场景，避免重复修改。
 
+## 原生错误诊断
+
+普通 MCP 操作失败时会返回 `error` 与 `job`，后者包含任务 ID、原生操作名、状态、`errorType` 和 `errorTrace`。渲染通过 `keyshot_get_job` 查询同样的字段。相机、材质、可见性、环境等修改会回读可验证的目标值；模型导入比较导入前后几何数量及节点，保存和渲染会检查新文件。
+
+`diagnostics.nativeLogLines` 提供任务开始后 KeyShot 日志新增的错误或警告行（最多 12 条），`diagnostics.possibleDialogs` 提供 Windows 慢任务期间可读取的疑似对话框标题、窗口类别和原生静态文本。`keyshot_status` 也能显示活动任务诊断和停滞时发现的疑似弹窗。日志与弹窗是诊断证据，原生 API 成功或失败仍依据返回值、异常与结果验证判断。
+
+日志使用 [KeyShot 官方 AppData 路径](https://support.keyshot.com/en/knowledge-base/keyshot-file-paths)，无需新增 Python 依赖或工具。自定义界面控件、未启用的日志和整个 KeyShot 进程崩溃可能缺少详细错误；此时结合本机 `.status.json` 心跳与 KeyShot 日志定位。错误后的场景可能已部分修改，应先查任务和场景再决定是否重试。
+
+### GPU 故障与崩溃记录
+
+`keyshot_get_scene` 会在 API 支持时返回 `renderEngine`，渲染任务的 `context` 保留引擎、几何计数和渲染参数。纯 NURBS 且无三角网格的 GPU 渲染会在原生调用前报错。`diagnostics.nativeFindings` 提供 GPU 显存、CUDA/OptiX、OpenGL 上下文、驱动重置等原始错误证据。
+
+原生任务开始前写入同配置目录的 `config.job.json` 或 `lan.job.json`，任务完成后更新。上次会话未确认的任务会在桥接重启时保留到 `.interrupted.json`。MCP 失联时返回此前观察的状态及任务；同机连接还能读取本地记录。无法单凭网络超时确定是否崩溃。
+
+Windows 上，即使 KeyShot 已退出或桥接端口不可访问，也可在配对包解压目录运行新版管理脚本（默认收集过去 60 分钟的事件）：
+
+```powershell
+.\keyshot.ps1 crash
+```
+
+报告保存在 `%USERPROFILE%\.config\keyshot-mcp\last-crash-report.json`。可指定 `-LookbackMinutes 120`。报告包含任务记录、心跳、进程状态、官方日志尾部、Windows 应用崩溃/显示驱动事件和 Crashpad 转储元数据。收集过程使用本机文件和系统事件，不需要额外端口。
+
 ## 边界与检查
 
 桥接仅暴露固定操作，不提供任意 Python 执行。默认组件通信走本机回环地址，项目本身不上传场景或图像；MCP 客户端如何处理工具返回的数据取决于其自身配置。

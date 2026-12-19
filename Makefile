@@ -1,4 +1,4 @@
-.PHONY: help install setup build start http test check doctor status stop bridge-stop bridge-test go-build go-setup go-start go-http go-test go-check check-all package package-go package-all verify-go verify-packages lan-pack lan-check lan-connect lan-background windows-test skill-install
+.PHONY: help install setup build start http test check doctor status stop bridge-stop bridge-test go-build go-setup go-start go-http go-test go-check check-all package package-go package-all verify-go verify-packages lan-pack lan-check lan-connect lan-background windows-test crash-report skill-install
 
 GO ?= go
 UPX_BIN ?= upx
@@ -18,7 +18,8 @@ help:
 	@echo "test / check    Go、Python 测试 / 构建和协议集成验证"
 	@echo "status / doctor / stop  健康检查 / 场景读取 / 停止桥接"
 	@echo "bridge-test     禁用 site-packages 测试 Python 桥接"
-	@echo "windows-test    PowerShell 安装与防火墙模拟测试"
+	@echo "windows-test    PowerShell 安装、崩溃诊断与防火墙模拟测试"
+	@echo "crash-report    在 Windows KeyShot 主机生成本地崩溃报告"
 	@echo "lan-pack        KS_HOST=Windows地址，可选 KS_CLIENT、KS_PORT、KS_IDLE、KS_OUTPUT"
 	@echo "bridge-script   生成同机/异机通用的单文件桥接脚本"
 	@echo "lan-check / lan-connect  测试连接 / 验证后更新客户端地址"
@@ -61,6 +62,8 @@ lan-pack lan-check lan-connect lan-background:
 	$(PYTHON) scripts/lan-http.py $(@:lan-%=%)
 .PHONY: bridge-script
 bridge-script: lan-background
+crash-report:
+	"$(PWSH)" -NoProfile -File scripts/windows/keyshot.ps1 crash
 windows-test:
 	"$(PWSH)" -NoProfile -File tests/windows.ps1
 skill-install:

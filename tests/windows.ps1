@@ -31,7 +31,43 @@ try {
     function Get-NetIPAddress { [pscustomobject]@{InterfaceIndex=1} }
     function Get-NetConnectionProfile { [pscustomobject]@{NetworkCategory='Public'} }
     function Get-NetTCPConnection { [pscustomobject]@{OwningProcess=10} }
-    function Get-Process { [pscustomobject]@{ProcessName='keyshot';Path=$global:ksProgram} }
+    function Get-Process {
+        [CmdletBinding()]param($Id)
+        if ($Id -eq 123456) {return [pscustomobject]@{ProcessName='unrelated'; StartTime=(Get-Date)}}
+        [pscustomobject]@{ProcessName='keyshot';Path=$global:ksProgram;StartTime=(Get-Date).AddHours(-1)}
+    }
+    function Get-WinEvent {
+        [CmdletBinding()]param($FilterHashtable,$MaxEvents)
+        if ($FilterHashtable.LogName -eq 'Application') {
+            [pscustomobject]@{Id=1000;ProviderName='Application Error';TimeCreated=Get-Date;RecordId=101;Message='Faulting application: keyshot.exe, module nvoglv64.dll'}
+            [pscustomobject]@{Id=1000;ProviderName='Application Error';TimeCreated=Get-Date;RecordId=102;Message='Faulting application: another.exe'}
+        } else {
+            [pscustomobject]@{Id=4101;ProviderName='Display';TimeCreated=Get-Date;RecordId=103;Message='Display driver stopped responding'}
+        }
+    }
+    $originalLocalAppData = $env:LOCALAPPDATA
+    $originalAllUsers = $env:ALLUSERSPROFILE
+    $originalProgramData = $env:ProgramData
+    try {
+        $env:LOCALAPPDATA=$dir; $env:ALLUSERSPROFILE=$dir; $env:ProgramData=$dir
+        $logDir=Join-Path $dir 'Luxion/KeyShot'
+        [void][IO.Directory]::CreateDirectory($logDir)
+        [IO.File]::WriteAllText((Join-Path $logDir 'KeyShot.log'),("CUDA_ERROR_OUT_OF_MEMORY " + ('a'*64)))
+        $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $jobRecord=@{pid=123456;sessionStartedAt=($now-60);job=@{id='test';operation='render_image';status='running';context=@{renderEngine=@{mode='gpu'}}}}
+        $jobRecord | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $dir '.config/keyshot-mcp/lan.job.json')
+        & $script crash | Out-Null
+        & $script crash | Out-Null
+        $report=Get-Content (Join-Path $dir '.config/keyshot-mcp/last-crash-report.json') -Raw | ConvertFrom-Json
+        if ($report.sessions[0].assessment -ne 'unconfirmedJobAfterProcessExit') {throw 'Interrupted job evidence missing'}
+        if ($report.applicationEvents.events.Count -ne 1 -or $report.applicationEvents.events[0].id -ne 1000) {throw 'KeyShot crash event filter failed'}
+        if ($report.displayDriverEvents.events[0].id -ne 4101) {throw 'Display driver event missing'}
+        foreach ($category in 'gpuMemory','gpuDriverReset','gpuDriverModule') {if ($category -notin $report.nativeFindings.category) {throw "Missing GPU finding: $category"}}
+        if ($report.nativeLogTails.tailLines -notmatch 'CUDA_ERROR_OUT_OF_MEMORY.*\[redacted\]') {throw 'Native log evidence or redaction missing'}
+        if ((Get-Content (Join-Path $dir '.config/keyshot-mcp/last-crash-report.json') -Raw).Contains(('a'*64))) {throw 'Diagnostic report leaked secret'}
+    } finally {
+        $env:LOCALAPPDATA=$originalLocalAppData; $env:ALLUSERSPROFILE=$originalAllUsers; $env:ProgramData=$originalProgramData
+    }
     function Get-NetFirewallProfile { [pscustomobject]@{Enabled='True';DefaultInboundAction='Block'} }
     function Get-NetFirewallRule {
         [CmdletBinding()]param([Parameter(ParameterSetName='id')]$Name,[Parameter(ParameterSetName='filter')]$Action,
@@ -62,7 +98,7 @@ try {
     $global:ksFail=$true
     & $script repair
     if ($LASTEXITCODE -ne 1 -or $global:ksRules.native.LocalPort -ne 'Any') {throw 'Expected non-zero status and rollback'}
-    Write-Host 'PASS isolated install, stop, scoped firewall, idempotence, undo and expected simulated failure'
+    Write-Host 'PASS isolated install, stop, crash report, scoped firewall, idempotence, undo and expected simulated failure'
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }

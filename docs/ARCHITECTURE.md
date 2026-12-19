@@ -39,6 +39,20 @@ Go 客户端对连接超时、临时网络连接失败和安全查询的响应�
 
 `make bridge-stop` 调用桥接 `/shutdown`，停止接收新任务并取消排队任务。HTTP 工作线程自行释放监听端口。已开始的原生操作返回后才结束调度。MCP server 与桥接生命周期独立，关闭 MCP 客户端不会自动停止桥接。
 
+## 原生诊断
+
+`NativeDiagnostics` 在任务开始时记录官方日志文件的身份及大小，在执行完后读取新增尾部（每文件最多 64 KiB），筛选错误/警告，返回最多 12 条消息。任务执行超过 5 秒时，HTTP 查询可按两秒间隔采样；Windows 上额外以有超时的 Win32 消息读取本进程的可见疑似对话框，保留可取得的静态文本。调度停滞的健康检查也会尝试读取对话框。诊断仅使用文件及系统窗口信息，HTTP 线程不会调用 lux。
+
+失败任务包含异常类型和有限的调用栈，并通过 Go MCP `job` 字段返回。任务仍在运行时，诊断也会随心跳写到 `config.status.json`/`lan.status.json`。日志和疑似弹窗不改变任务终态，因为它们可能来自 KeyShot 的其他后台活动。没有日志、Qt 自绘窗口、进程崩溃或 GIL 被原生操作占用时，无法保证取得原生错误正文。`keyshot_status` 和 `keyshot_get_job` 仍用于确认实际运行状态。
+
+### GPU 与进程退出
+
+`Dispatcher.render_engine()` 基于 KeyShot 2025.3 `getRenderEngine()` 及公开引擎常量读取 CPU/GPU 模式，旧版本缺少 API 时返回 unknown。GPU 正式渲染前持久化引擎、几何计数及尺寸、采样、输出路径。纯 NURBS 且无三角网格时拦截。GPU 与原生异常分类来自日志、弹窗和异常文本，仅作为证据。
+
+`CrashJournal` 在 GUI 线程进入原生操作前将有限任务内容原子落盘并 `fsync`，原生操作结束后更新记录；HTTP 心跳仍单独写入。新桥接成功绑定后检查上次未完成任务，并保存 `.interrupted.json`。Go 客户端记录最新已观察的任务及状态；失联后返回证据与未知进程状态，仅在回环连接时读取同机配置旁的持久化诊断。
+
+Windows `keyshot.ps1 crash` 独立于 KeyShot 进程执行，收集 KeyShot 官方日志尾部、本地快照、Process PID、Windows 应用事件和显卡驱动事件、Crashpad 转储文件元数据。事件时间窗口默认 60 分钟，GPU 日志与系统事件的存在并不单独证明因果关系。
+
 ## 配置、路径与认证
 
 `make setup` 保留已有 `~/.config/keyshot-mcp/config.json`，并生成 `.mcp.json` 与 `.local/mcp-go.json`。后两者仅保存本机启动路径及配置路径；秘密保存在用户配置中，生成时不会输出密钥。POSIX 系统中新配置目录使用 `0700`，文件使用 `0600`。自定义 `KEYSHOT_MCP_CONFIG` 时，MCP server 和 KeyShot 脚本需要读到同一份配置。
@@ -56,3 +70,5 @@ Go SDK 集成测试通过模拟桥接验证 stdio、HTTP MCP 传输和任务处�
 目标 API 依据 [KeyShot 2025.3 `lux` 文档](https://media.keyshot.com/scripting/doc/2025.3/lux.html)。启动方式及 Scripting 许可要求参考 [KeyShot Studio 2025 手册](https://manuals.keyshot.com/kss2025/en-us/manual/scripting.html)。
 
 Windows KeyShot 2025.1 局域网实测中，关闭脚本控制台后，`windows-timer` 仍在运行，Go MCP 成功读取当前空场景。此次没有修改场景或停止桥接。长时间运行、原生渲染和渲染中停止仍需单独验证。
+
+后续 Windows 真机测试成功捕获 KeyShot 原生 `Unknown material!`，空场景完成 32×32 渲染。受控 Win32 对话框与独立临时错误日志探针验证了运行中查询、失败任务诊断及心跳恢复；日志内容为模拟故障，不代表已验证 GPU 崩溃。

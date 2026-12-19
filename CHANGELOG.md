@@ -1,5 +1,30 @@
 # 变更记录
 
+## GPU 故障和进程崩溃证据
+
+- 读取 KeyShot 当前渲染引擎，任务进入正式渲染前记录 CPU/GPU 模式、几何计数、尺寸、采样和输出路径。GPU 模式下，纯 NURBS 且没有三角网格时明确拒绝原生渲染，并返回结构化几何诊断。
+- 识别 CUDA/OptiX、GPU 显存、驱动重置、OpenGL 上下文、GPU 驱动模块及原生访问冲突的已知错误文本。`nativeFindings` 保存来源及原始证据，不将日志推断直接当作故障根因。
+- 在调用原生 API 前原子写入 `config.job.json`/`lan.job.json` 并同步刷盘，完成后更新任务终态；新桥接启动时保留上一会话未确认的任务到 `.interrupted.json`。状态查询返回会话 ID 和记录可用性。
+- Go MCP 失联时返回最近观察到的任务和心跳；同机连接额外尝试读取本地持久化记录。LAN 模式用 Windows 管理脚本 `crash` 汇总 KeyShot 日志尾部、系统程序崩溃事件、显卡驱动事件及 Crashpad 转储文件元数据。未新增诊断端口或常驻进程。
+- 回归测试使用独立模拟子进程突然退出，验证原生渲染调用前的 GPU 任务记录在退出后仍可读取并在新会话中保留。真实 KeyShot GPU 崩溃及 Windows 真实事件日志仍需实机验证。
+- Windows 新版桥接实测：场景接口读取 `RENDER_ENGINE_PRODUCT`（CPU、代码 0），32×32、1 sample 渲染成功产出 2781 字节图像。渲染任务完整返回实际引擎、几何计数、尺寸、采样和输出路径，随后 `journalAvailable=true`、同一会话 `dispatchState=ready`。Windows 上的报告文件尚未直接读取验证。
+- Windows 实际 GPU 渲染模式验证：用户切换 GPU 后，场景查询任务 `1012287d-fbf8-44c3-8cbf-abd57c84de60` 的 HTTP 轮询和 TCP 47831 一度超时，但 Windows 主机仍可 ping 通。约 73.6 秒后原任务成功且同一会话自行恢复，场景返回 `RENDER_ENGINE_PRODUCT_GPU`（代码 3）。随后 32×32、1 sample GPU 渲染用时约 13.4 秒，输出 2769 字节；任务 context 记录真实 GPU 模式，状态 `succeeded`，连接 `ready`，`journalAvailable=true`。切换期间未返回具体 GPU 驱动错误日志，本轮无崩溃。
+
+## 导入模型静默失败检测
+
+- Windows 真机边界测试：空场景成功输出 32×32 PNG（2780 字节），将 PNG 作为模型导入时 `importFile` 未抛异常，场景节点、几何数量与修改状态均未变化，但旧桥接返回成功。新版桥接比较导入前后几何数量及节点关系，无可观测新增模型时返回 `NativeOperationError`，避免把静默失败视为导入成功。
+- 增加模拟无操作导入的回归测试，并保留真实新增模型的正常分支。
+- 同轮 Windows 边界测试验证用 PNG 打开 BIP/KSP 工程时返回 `Unsupported extension: .png`，渲染到已存在的测试图片且未允许覆盖时返回 `Output exists`；两次均未改变场景。Codex 当前配置所指向的已安装二进制仍为旧构建，项目新版二进制通过独立 MCP 验证。
+
+## KeyShot 原生错误诊断增强
+
+- Python 桥接记录异常类别、简短调用栈、任务 ID 与操作名，Go MCP 返回完整失败任务；等待超时时保留最近的任务状态与诊断。渲染继续使用异步任务查询。
+- 检查原生 API 显式返回 `False`，并回读相机、环境、材质（包括组内物体）及可见性以识别未生效的操作。保存和渲染继续确认新文件输出。
+- Windows/macOS 自动检查 KeyShot 官方 AppData 日志位置，读取任务开始后新增的有限错误和警告行；Windows 慢任务及调度停滞时探测本进程可能的对话框。诊断不自动关闭窗口或重复提交任务。
+- 运行中任务的诊断可随心跳写入本机状态文件。配对密钥从报告文本中移除。Windows 真机弹窗文本及 GPU 崩溃场景仍需实测。
+- Windows 真机小规模测试：不存在的模型文件、无效节点、渲染输出目录缺失均返回 `failed`、`ValueError` 和调用栈；不存在的材质触发 KeyShot 原生 `Unknown material!` 异常，使用新版 Go MCP 验证 `isError=true` 和完整 `job` 返回。测试结束场景读回与测试前一致，桥接恢复 `ready`。现有长驻旧版 Go MCP 仍须重新加载连接才能直接返回完整 `job`。原生日志新增行及弹窗/GPU 错误未在本轮触发。
+- Windows 真机受控诊断探针：12 秒真实 Win32 `#32770` 弹窗打开时，健康查询在 5.67、7.99、10.28 秒读到活动任务、完整窗口标题/静态文本及本任务新增的模拟 GPU 错误日志行；弹窗自动关闭后，任务 `30ca0016-ac71-40c4-9d86-2b045eecf088` 返回 `failed`、`RuntimeError`、调用栈和保留的诊断信息。旧日志行未混入结果。Qt 脚本控制台也被列为疑似窗口，需据内容判断。桥接随后恢复 `ready`，场景保持未修改。探针使用独立临时日志，未触发实际 GPU 崩溃。
+
 ## Windows PowerShell 安装命令
 
 - 安装和重装指导补充当前进程范围的 Set-ExecutionPolicy Bypass 命令，随后执行 keyshot.ps1 install。

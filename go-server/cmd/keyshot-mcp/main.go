@@ -96,6 +96,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		result, err := client.Health(ctx)
 		if err != nil {
+			if evidence := client.UnavailableEvidence(err); evidence != nil {
+				_ = json.NewEncoder(stdout).Encode(map[string]any{"error": err.Error(), "diagnostics": evidence})
+			}
 			return err
 		}
 		health, ok := result.(map[string]any)

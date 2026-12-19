@@ -61,6 +61,8 @@ python3 scripts/lan-http.py connect --host 192.168.1.20
 
 ## 4. 故障处理
 
+KeyShot 进程退出或 GPU 故障时，可在原私有包解压目录（使用包含新版管理入口的私有包）打开 PowerShell，运行 `.\keyshot.ps1 crash`。Windows 会生成 `%USERPROFILE%\.config\keyshot-mcp\last-crash-report.json`，包含上次任务记录、心跳、进程状态、原生日志尾部、Windows 应用崩溃和驱动事件、Crashpad 转储信息。默认收集过去 60 分钟的事件，可使用 `-LookbackMinutes 120`。此操作依赖本机诊断数据，在桥接断开时也可执行，不需要额外网络端口。
+
 - 新版 `/health` 提供 `dispatchState`（ready、busy、stalled、stopping）、`dispatchAgeSeconds`、`activeJob` 和 `stopReason`。无活动任务且界面心跳超过 5 秒没有更新时显示 stalled。KeyShot 界面仍可操作时重新运行新版脚本可重新注册失效定时器，保留队列。
 - Windows 本机 `%USERPROFILE%\.config\keyshot-mcp\lan.status.json` 每约 2 秒记录 PID、更新时间、任务及心跳状态，并在 HTTP 服务退出时记录停止原因。文件不含密钥。KeyShot 进程挂起或崩溃时，文件也可能停止更新。恢复 KeyShot 后重新检查场景与任务，避免重复导入或渲染。
 

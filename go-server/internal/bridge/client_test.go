@@ -6,6 +6,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +30,40 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 
 func writeJob(w http.ResponseWriter, status string) {
 	_ = json.NewEncoder(w).Encode(Job{"id": testID, "operation": "set_visibility", "status": status, "result": map[string]bool{"ok": true}, "extension": 123})
+}
+
+func TestUnavailableEvidencePreservesObservedJobAndLocalJournal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"dispatchState": "busy", "timerTicks": 12})
+			return
+		}
+		writeJob(w, "running")
+	}))
+	defer server.Close()
+	configPath := filepath.Join(t.TempDir(), "config.json")
+	journal := `{"pid":123,"job":{"id":"` + testID + `","status":"running","context":{"renderEngine":{"mode":"gpu"}}}}`
+	if err := os.WriteFile(filepath.Join(filepath.Dir(configPath), "config.job.json"), []byte(journal), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := New(config.Config{BridgeURL: server.URL, Path: configPath, Token: strings.Repeat("a", 64), RequestTimeout: time.Second})
+	client.retryDelay = time.Millisecond
+	if _, err := client.Health(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetJob(context.Background(), testID); err != nil {
+		t.Fatal(err)
+	}
+	server.Close()
+	_, err := client.Health(context.Background())
+	evidence := client.UnavailableEvidence(err)
+	if err == nil || evidence["processState"] != "unknown" || evidence["lastObservedHealth"] == nil || evidence["lastObservedJob"] == nil || evidence["localJobJournal"] == nil {
+		t.Fatalf("missing evidence: err=%v evidence=%v", err, evidence)
+	}
+	client.config.BridgeURL = "http://192.168.1.1:47831"
+	if remote := client.UnavailableEvidence(err); remote["localJobJournal"] != nil {
+		t.Fatalf("remote error was associated with local files: %v", remote)
+	}
 }
 
 func TestExecutePreservesPollingErrorAndNeverResubmits(t *testing.T) {

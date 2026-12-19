@@ -28,7 +28,11 @@ class FakeNode:
     def getMaterial(self): return self.material
     def show(self): self.hidden = False
     def hide(self): self.hidden = True
-    def setMaterial(self, mat, link=False): self.material = mat
+    def setMaterial(self, mat, link=False):
+        self.material = mat
+        if self.children is not None:
+            for child in self.children:
+                child.setMaterial(mat, link=link)
 
 
 class FakeOptions:
@@ -64,10 +68,13 @@ class FakeLux:
         self.import_opts = None
         self.cancel_render = False
     def getSceneTree(self): return self.root
-    def getSceneInfo(self): return {"name": "Fake test scene", "objects": 2}
+    def getSceneInfo(self): return {"name": "Fake test scene", "objects": len(self.root.children)}
     def isSceneChanged(self): return self.changed
     def openFile(self, path, dontAsk): self.changed = False
-    def importFile(self, path, showOpts, dontAsk, opts): self.import_opts = opts
+    def importFile(self, path, showOpts, dontAsk, opts):
+        self.import_opts = opts
+        self.root.children.append(FakeNode(len(self.root.children) + 1, Path(path).stem))
+        self.changed = True
     def saveFile(self, path): Path(path).write_bytes(b"TEST BIP"); self.changed = False
     def getCameras(self): return ["Camera 1", "Camera 2"]
     def getCamera(self): return self.active

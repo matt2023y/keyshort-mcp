@@ -23,6 +23,7 @@ var userHomeDir = os.UserHomeDir
 // Config contains only the settings used by the MCP server. Additional fields
 // such as allowedRoots belong to the bridge and are left untouched.
 type Config struct {
+	Path           string
 	BridgeURL      string
 	Token          string
 	MCPToken       string
@@ -50,7 +51,11 @@ func Load() (Config, error) {
 			stored[field], _ = json.Marshal(value)
 		}
 	}
-	return parseConfig(stored)
+	cfg, err := parseConfig(stored)
+	if err == nil {
+		cfg.Path = path
+	}
+	return cfg, err
 }
 
 func configPath() (string, error) {

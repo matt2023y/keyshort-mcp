@@ -12,6 +12,10 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -25,11 +29,30 @@ type Job map[string]any
 func (j Job) ID() string     { value, _ := j["id"].(string); return value }
 func (j Job) Status() string { value, _ := j["status"].(string); return value }
 
+// JobError preserves the last known native task record for MCP error responses.
+// A running record after a timeout does not imply the native operation failed.
+type JobError struct {
+	Message string
+	Job     Job
+	Cause   error
+}
+
+func (e *JobError) Error() string { return e.Message }
+func (e *JobError) Unwrap() error { return e.Cause }
+
+// A transport failure is evidence of lost contact, not proof of a crash.
+type unreachableError struct{ message string }
+
+func (e *unreachableError) Error() string { return e.message }
+
 type Client struct {
 	config       config.Config
 	http         *http.Client
 	pollInterval time.Duration
 	retryDelay   time.Duration
+	observations sync.Mutex
+	lastHealth   map[string]any
+	lastJob      map[string]any
 }
 
 const maxAttempts = 4
@@ -85,12 +108,15 @@ func (c *Client) requestOnce(ctx context.Context, path, method string, body any)
 	req.Header.Set("Content-Type", "application/json")
 	response, err := c.http.Do(req)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, false, ctx.Err()
+		}
 		hint := "Check the bridge port and allowedClient."
 		switch {
 		case errors.Is(err, syscall.EHOSTDOWN), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
 			hint = "Host unreachable. Check the Windows machine, IP address, LAN and VPN route."
 		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, syscall.ETIMEDOUT):
-			hint = "Timeout. Check listener, Windows network profile and blocking rules (keyshot.ps1 diagnose)."
+			hint = "Timeout. KeyShot may be busy, hung, exited, or unreachable. Check the Windows crash report and network (keyshot.ps1 crash / diagnose)."
 		case errors.Is(err, syscall.ECONNREFUSED):
 			hint = "Connection refused. Start the script inside KeyShot and check idleSeconds."
 		case errors.Is(err, syscall.ECONNRESET), errors.Is(err, io.EOF):
@@ -103,7 +129,7 @@ func (c *Client) requestOnce(ctx context.Context, path, method string, body any)
 		// Do not expose request headers, transport diagnostics, or authentication.
 		// POST may be retried only before a connection was assigned.
 		retry := transientTransportError(err) && (method != http.MethodPost || !gotConnection.Load())
-		return nil, retry, errors.New(message)
+		return nil, retry, &unreachableError{message: message}
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized {
@@ -115,7 +141,10 @@ func (c *Client) requestOnce(ctx context.Context, path, method string, body any)
 		if method == http.MethodPost {
 			message += "; submission outcome is unknown. Inspect the scene before retrying."
 		}
-		return nil, method != http.MethodPost && transientTransportError(err), errors.New(message)
+		if transientTransportError(err) {
+			return nil, method != http.MethodPost, &unreachableError{message: message}
+		}
+		return nil, false, errors.New(message)
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		if object, ok := value.(map[string]any); ok {
@@ -129,7 +158,78 @@ func (c *Client) requestOnce(ctx context.Context, path, method string, body any)
 }
 
 func (c *Client) Health(ctx context.Context) (any, error) {
-	return c.request(ctx, "/health", http.MethodGet, nil)
+	value, err := c.request(ctx, "/health", http.MethodGet, nil)
+	if health, ok := value.(map[string]any); err == nil && ok {
+		observation := map[string]any{"observedAt": time.Now().UTC()}
+		for _, key := range []string{"sessionId", "dispatchState", "timerTicks", "dispatchAgeSeconds", "activeJob", "stopReason", "stopping"} {
+			if item, exists := health[key]; exists {
+				observation[key] = item
+			}
+		}
+		c.observations.Lock()
+		c.lastHealth = observation
+		c.observations.Unlock()
+	}
+	return value, err
+}
+
+func (c *Client) observeJob(job Job) {
+	observation := map[string]any{"observedAt": time.Now().UTC()}
+	for _, key := range []string{"id", "operation", "status", "startedAt", "finishedAt", "context", "errorType", "error", "diagnostics"} {
+		if item, exists := job[key]; exists {
+			observation[key] = item
+		}
+	}
+	c.observations.Lock()
+	c.lastJob = observation
+	c.observations.Unlock()
+}
+
+// UnavailableEvidence returns only recorded observations. A remote host's files
+// are never read as if they were on the controller; the operator can run crash
+// diagnostics on the KeyShot machine without opening any additional port.
+func (c *Client) UnavailableEvidence(err error) map[string]any {
+	var unreachable *unreachableError
+	if !errors.As(err, &unreachable) {
+		return nil
+	}
+	evidence := map[string]any{"connectionState": "unreachable", "processState": "unknown",
+		"hint": "On the KeyShot host, run keyshot.ps1 crash. Check the last job and output before re-submitting work."}
+	c.observations.Lock()
+	if c.lastHealth != nil {
+		evidence["lastObservedHealth"] = c.lastHealth
+	}
+	if c.lastJob != nil {
+		evidence["lastObservedJob"] = c.lastJob
+	}
+	c.observations.Unlock()
+	parsed, parseErr := url.Parse(c.config.BridgeURL)
+	if parseErr == nil && c.config.Path != "" && (parsed.Hostname() == "localhost" || net.ParseIP(parsed.Hostname()).IsLoopback()) {
+		base := strings.TrimSuffix(c.config.Path, filepath.Ext(c.config.Path))
+		for key, suffix := range map[string]string{"localHeartbeat": ".status.json", "localJobJournal": ".job.json", "previousInterruptedJob": ".interrupted.json"} {
+			if record := readDiagnosticRecord(base + suffix); record != nil {
+				evidence[key] = record
+			}
+		}
+	}
+	return evidence
+}
+
+func readDiagnosticRecord(path string) map[string]any {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (256<<10)+1))
+	if err != nil || len(data) > 256<<10 {
+		return nil
+	}
+	var record map[string]any
+	if json.Unmarshal(data, &record) != nil {
+		return nil
+	}
+	return record
 }
 
 func (c *Client) Stop(ctx context.Context) (any, error) {
@@ -167,7 +267,11 @@ func (c *Client) Submit(ctx context.Context, operation string, args map[string]a
 	if err != nil {
 		return nil, err
 	}
-	return parseJob(value)
+	job, err := parseJob(value)
+	if err == nil {
+		c.observeJob(job)
+	}
+	return job, err
 }
 
 func (c *Client) jobRequest(ctx context.Context, id, method string) (Job, error) {
@@ -179,6 +283,7 @@ func (c *Client) jobRequest(ctx context.Context, id, method string) (Job, error)
 			if job.ID() != id {
 				err = errors.New("bridge returned a different job ID")
 			} else {
+				c.observeJob(job)
 				return job, nil
 			}
 		}
@@ -203,23 +308,32 @@ func (c *Client) Execute(ctx context.Context, operation string, args map[string]
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, c.config.RequestTimeout)
 	defer cancel()
+	lastJob := submitted
 	for waitCtx.Err() == nil {
 		job, err := c.GetJob(waitCtx, submitted.ID())
 		if waitCtx.Err() != nil {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("Cannot observe job %s: %w. The job may still run; use keyshot_get_job to check it before resubmitting", submitted.ID(), err)
+			return nil, &JobError{Message: fmt.Sprintf("Cannot observe job %s: %v. The job may still run; use keyshot_get_job to check it before resubmitting", submitted.ID(), err), Job: lastJob, Cause: err}
 		}
+		lastJob = job
 		switch job.Status() {
 		case "succeeded":
-			return job["result"], nil
+			result := job["result"]
+			if diagnostics, ok := job["diagnostics"].(map[string]any); ok && len(diagnostics) > 0 {
+				if object, ok := result.(map[string]any); ok {
+					object["diagnostics"] = diagnostics
+					object["jobId"] = job.ID()
+				}
+			}
+			return result, nil
 		case "failed", "cancelled":
 			message, ok := job["error"].(string)
 			if !ok {
 				message = job.Status()
 			}
-			return nil, fmt.Errorf("%s (job %s)", message, job.ID())
+			return nil, &JobError{Message: fmt.Sprintf("%s (job %s)", message, job.ID()), Job: job}
 		}
 		timer := time.NewTimer(c.pollInterval)
 		select {
@@ -232,12 +346,14 @@ func (c *Client) Execute(ctx context.Context, operation string, args map[string]
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cleanupCancel()
 	state := "unknown"
-	if job, err := c.CancelJob(cleanupCtx, submitted.ID()); err == nil {
-		state = job.Status()
+	cleanupJob, cleanupErr := c.CancelJob(cleanupCtx, submitted.ID())
+	if cleanupErr == nil {
+		state = cleanupJob.Status()
+		lastJob = cleanupJob
 	}
 	reason := "Wait timed out"
 	if ctx.Err() != nil {
 		reason = "Caller cancelled wait"
 	}
-	return nil, fmt.Errorf("%s for job %s; status=%s. Queued work is cancelled when possible. Running work may still finish. Use keyshot_get_job; do not resubmit blindly", reason, submitted.ID(), state)
+	return nil, &JobError{Message: fmt.Sprintf("%s for job %s; status=%s. Queued work is cancelled when possible. Running work may still finish. Use keyshot_get_job; do not resubmit blindly", reason, submitted.ID(), state), Job: lastJob, Cause: cleanupErr}
 }

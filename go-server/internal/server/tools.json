@@ -1,7 +1,7 @@
 [
   {
     "name": "keyshot_status",
-    "description": "Check bridge connection, API capabilities, allowed file roots and job counts. Does not call lux from an HTTP worker.",
+    "description": "Check bridge connection, API capabilities, job counts, dispatch and interrupted-job diagnostics, including possible Windows dialogs. On loss of contact, read last-known evidence. Does not call lux from an HTTP worker.",
     "inputSchema": {
       "type": "object",
       "properties": {},
@@ -19,7 +19,7 @@
   },
   {
     "name": "keyshot_get_scene",
-    "description": "Read scene metadata and a bounded flat scene tree. Use returned node IDs for subsequent edits. IDs may change after import/open.",
+    "description": "Read scene metadata, active CPU/GPU render engine when supported, and a bounded flat scene tree. Use returned node IDs for subsequent edits. IDs may change after import/open.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -467,7 +467,7 @@
   },
   {
     "name": "keyshot_get_job",
-    "description": "Read a bridge job including render completion, output path or error. Jobs survive MCP restarts but are lost on bridge restart. Completed history is bounded.",
+    "description": "Read a bridge job including render completion, output path, error type and evidence from available native logs or possible Windows dialogs. Jobs survive MCP restarts but are lost on bridge restart. Completed history is bounded.",
     "inputSchema": {
       "type": "object",
       "properties": {

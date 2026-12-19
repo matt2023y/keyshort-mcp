@@ -146,6 +146,43 @@ func TestOfficialClientCallsAndValidationBeforeBridge(t *testing.T) {
 	}
 }
 
+func TestNativeJobErrorDetailsReachMCP(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"e4d398e0-4c07-4f7d-89f3-85a022c31884","operation":"import_model","status":"failed","error":"Native failure","errorType":"RuntimeError","diagnostics":{"nativeLogLines":["GPU error"]}}`))
+	}))
+	defer mock.Close()
+	srv, err := New(bridge.New(config.Config{BridgeURL: mock.URL, Token: strings.Repeat("a", 64), RequestTimeout: time.Second}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := srv.Connect(ctx, serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "keyshot_import_model", Arguments: map[string]any{"path": "/tmp/model.obj"}})
+	if err != nil || !result.IsError {
+		t.Fatalf("result=%v err=%v", result, err)
+	}
+	var failure map[string]any
+	if err := json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &failure); err != nil {
+		t.Fatal(err)
+	}
+	job, ok := failure["job"].(map[string]any)
+	if !ok || job["errorType"] != "RuntimeError" || !strings.Contains(result.Content[0].(*mcp.TextContent).Text, "GPU error") {
+		t.Fatalf("missing native diagnostics: %v", failure)
+	}
+}
+
 type authenticatedTransport struct{ token string }
 
 func (a authenticatedTransport) RoundTrip(r *http.Request) (*http.Response, error) {

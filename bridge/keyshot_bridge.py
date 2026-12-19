@@ -7,12 +7,14 @@ import hmac
 import json
 import math
 import os
+import re
 import errno
 import shutil
 import secrets
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,7 +26,7 @@ OPERATIONS = {
 }
 TERMINAL = {"succeeded", "failed", "cancelled"}
 DISPATCH_STALE_SECONDS = 5
-BACKGROUND_REVISION = 3
+BACKGROUND_REVISION = 6
 
 
 def number(value, label, low, high, integer=False):
@@ -51,6 +53,249 @@ def vec(value, label, low=-1e15, high=1e15, integer=False):
     if not isinstance(value, (list, tuple)) or len(value) != 3:
         raise ValueError(label + " must contain three numbers")
     return tuple(number(v, label, low, high, integer) for v in value)
+
+
+class NativeOperationError(RuntimeError):
+    """A native call reported failure or its result could not be verified."""
+
+
+def require_success(result, operation):
+    # Many lux methods return None on success. Only reject explicit False.
+    if result is False:
+        raise NativeOperationError("KeyShot reported failure: " + operation)
+
+
+def verify_value(label, actual, expected, angle=False):
+    if isinstance(expected, (int, float)) and not isinstance(expected, bool):
+        matches = math.isclose(actual, expected, rel_tol=1e-5, abs_tol=1e-5)
+        if angle:
+            matches = matches or math.isclose((actual - expected + 180) % 360 - 180, 0, abs_tol=1e-5)
+    else:
+        matches = actual == expected
+    if not matches:
+        raise NativeOperationError("KeyShot did not confirm %s: expected %r, observed %r" % (label, expected, actual))
+
+
+class NativeDiagnostics:
+    """Sample bounded, new error lines from documented KeyShot log locations."""
+
+    error_pattern = re.compile(r"\b(?:error|fatal|failed|failure|exception|unsupported|warning|crash)\b|not supported|wglMakeCurrent|CUDA_ERROR_|OPTIX_ERROR_|DXGI_ERROR_|GL_OUT_OF_MEMORY|device (?:lost|removed|hung)|access violation|0xc0000005|segmentation fault", re.I)
+    gpu_patterns = {
+        "gpuMemory": re.compile(r"(?:CUDA_ERROR_OUT_OF_MEMORY|OPTIX_ERROR_MEMORY_ALLOCATION_FAILED|GL_OUT_OF_MEMORY|(?:gpu|vram|device).{0,60}(?:out of memory|memory allocation failed)|out of (?:gpu|device|video) memory)", re.I),
+        "gpuDriverReset": re.compile(r"DXGI_ERROR_DEVICE_(?:REMOVED|HUNG|RESET)|(?:gpu|device|display driver).{0,60}(?:lost|removed|hung|reset|stopped responding)|CUDA_ERROR_LAUNCH_TIMEOUT|\bTDR\b", re.I),
+        "graphicsContext": re.compile(r"wglMakeCurrent|glXMakeCurrent|CGLSetCurrentContext|(?:OpenGL|graphics|GL) context.{0,60}(?:failed|invalid|lost|error|failure)|(?:failed|unable) to (?:create|make current).{0,40}(?:OpenGL|graphics|GL) context", re.I),
+        "gpuCompute": re.compile(r"CUDA_ERROR_|OPTIX_ERROR_|(?:CUDA|OptiX).{0,50}(?:error|failed|failure|exception|unsupported)|(?:error|failed).{0,50}(?:CUDA|OptiX)", re.I),
+        "gpuDriverModule": re.compile(r"\b(?:nvoglv64|nvlddmkm|nvcuda|nvwgf2umx|igd12um64xeh|ig9icd64|igxelpicd64|atio6axx|amdkmdag|amdxx64)\b", re.I),
+        "gpuUnsupportedGeometry": re.compile(r"NURBS.{0,100}(?:not supported|unsupported|GPU render|GPU mode|no triangle)|GPU.{0,100}NURBS", re.I),
+        "nativeCrash": re.compile(r"access violation|0xc0000005|segmentation fault|fatal exception|stack overflow|0xc0000409", re.I),
+    }
+
+    def __init__(self, config):
+        roots = []
+        if sys.platform == "win32":
+            for key in ("LOCALAPPDATA", "ALLUSERSPROFILE", "PROGRAMDATA"):
+                if os.environ.get(key):
+                    roots.append(Path(os.environ[key]) / "Luxion")
+        elif sys.platform == "darwin":
+            roots.append(Path.home() / "Library/Application Support/Luxion")
+        self.paths = list(dict.fromkeys(root / name / location / "KeyShot.log"
+                                       for root in roots for name in ("KeyShot", "KeyShot Studio")
+                                       for location in (".", "logs")))
+        self.secrets = [value for key in ("token", "mcpToken")
+                        if isinstance(value := config.get(key), str) and value]
+
+    def redact(self, text):
+        for secret in self.secrets:
+            text = text.replace(secret, "[redacted]")
+        return text[:4096]
+
+    def checkpoint(self):
+        positions = {}
+        for path in self.paths:
+            try:
+                stat = path.stat()
+                positions[path] = (stat.st_dev, stat.st_ino, stat.st_size)
+            except OSError:
+                positions[path] = None
+        return positions
+
+    def log_errors(self, positions):
+        lines = []
+        for path, previous in positions.items():
+            try:
+                with path.open("rb") as source:
+                    stat = os.fstat(source.fileno())
+                    identity = (stat.st_dev, stat.st_ino)
+                    offset = previous[2] if previous and previous[:2] == identity and previous[2] <= stat.st_size else 0
+                    if stat.st_size <= offset:
+                        continue
+                    start = max(offset, stat.st_size - 65536)
+                    source.seek(start)
+                    data = source.read(65536).decode("utf-8", errors="replace")
+                    if start > offset:
+                        data = data.partition("\n")[2]
+                    for line in data.splitlines():
+                        if self.error_pattern.search(line) or any(pattern.search(line) for pattern in self.gpu_patterns.values()):
+                            lines.append(self.redact(line.strip())[:512])
+            except OSError:
+                continue
+        return list(dict.fromkeys(lines))[-12:]
+
+    def dialogs(self):
+        if sys.platform != "win32":
+            return []
+        try:
+            return self._windows_dialogs()
+        except (AttributeError, OSError, ValueError, TypeError):
+            return []
+
+    def _windows_dialogs(self):
+        # Called from HTTP threads, never from the lux dispatch thread. Query
+        # only visible, owned/modal windows of this process; never dismiss them.
+        import ctypes
+        from ctypes import wintypes as w
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        callback = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        user.EnumWindows.argtypes = [callback, w.LPARAM]
+        user.EnumWindows.restype = w.BOOL
+        user.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        user.GetWindowThreadProcessId.restype = w.DWORD
+        user.IsWindowVisible.argtypes = [w.HWND]
+        user.IsWindowVisible.restype = w.BOOL
+        user.GetWindow.argtypes = [w.HWND, w.UINT]
+        user.GetWindow.restype = w.HWND
+        user.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+        user.GetClassNameW.restype = ctypes.c_int
+        user.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, ctypes.POINTER(ctypes.c_size_t)]
+        user.SendMessageTimeoutW.restype = w.LPARAM
+        user.EnumChildWindows.argtypes = [w.HWND, callback, w.LPARAM]
+        user.EnumChildWindows.restype = w.BOOL
+        windows = []
+        deadline = time.monotonic() + 0.5
+
+        def text(hwnd):
+            buffer = ctypes.create_unicode_buffer(512)
+            result = ctypes.c_size_t()
+            if user.SendMessageTimeoutW(hwnd, 0x000D, len(buffer), ctypes.addressof(buffer), 0x0002, 50, ctypes.byref(result)):
+                return self.redact(buffer.value)
+            return ""
+
+        @callback
+        def visit(hwnd, _):
+            if len(windows) >= 4 or time.monotonic() >= deadline:
+                return False
+            pid = w.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value != os.getpid() or not user.IsWindowVisible(hwnd):
+                return True
+            cls = ctypes.create_unicode_buffer(128)
+            user.GetClassNameW(hwnd, cls, len(cls))
+            if cls.value != "#32770" and not user.GetWindow(hwnd, 4):  # GW_OWNER
+                return True
+            title = text(hwnd)
+            messages = []
+
+            @callback
+            def child(control, _):
+                if len(messages) >= 8 or time.monotonic() >= deadline:
+                    return False
+                kind = ctypes.create_unicode_buffer(128)
+                user.GetClassNameW(control, kind, len(kind))
+                if kind.value == "Static" and user.IsWindowVisible(control):
+                    value = text(control)
+                    if value:
+                        messages.append(value)
+                return True
+
+            user.EnumChildWindows(hwnd, child, 0)
+            if title or messages or cls.value == "#32770":
+                windows.append({"title": title, "class": cls.value, "text": messages})
+            return True
+
+        user.EnumWindows(visit, 0)
+        return windows
+
+    def collect(self, positions, inspect_dialogs=False):
+        result = {}
+        lines = self.log_errors(positions)
+        if lines:
+            result["nativeLogLines"] = lines
+        if inspect_dialogs:
+            dialogs = self.dialogs()
+            if dialogs:
+                result["possibleDialogs"] = dialogs
+        return self.classify(result)
+
+    def classify(self, diagnostics, error=""):
+        evidence = [("nativeLog", line) for line in diagnostics.get("nativeLogLines", [])]
+        evidence.extend(("dialog", text) for dialog in diagnostics.get("possibleDialogs", [])
+                        for text in [dialog.get("title", ""), *dialog.get("text", [])])
+        if error:
+            evidence.append(("exception", error))
+        findings = []
+        for category, pattern in self.gpu_patterns.items():
+            for source, line in evidence:
+                if pattern.search(line):
+                    findings.append({"category": category, "source": source, "evidence": self.redact(line)[:512]})
+                    break
+        if findings:
+            diagnostics["nativeFindings"] = findings
+        return diagnostics
+
+
+class CrashJournal:
+    """Persist a bounded job record before native calls can terminate KeyShot."""
+
+    def __init__(self, config_path):
+        self.path = config_path.with_suffix(".job.json")
+        self.interrupted_path = config_path.with_suffix(".interrupted.json")
+        self.session_id = str(uuid.uuid4())
+        self.started_at = time.time()
+        self.available = True
+        self.previous = None
+
+    @staticmethod
+    def read(path):
+        try:
+            with path.open("rb") as source:
+                data = json.loads(source.read(256 * 1024))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, UnicodeError):
+            return None
+
+    @staticmethod
+    def write(path, record):
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            with temporary.open("w", encoding="utf-8") as output:
+                json.dump(record, output, ensure_ascii=False, allow_nan=False)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def recover(self):
+        previous = self.read(self.path)
+        self.previous = self.read(self.interrupted_path)
+        prior_job = previous.get("job") if previous else None
+        if isinstance(prior_job, dict) and prior_job.get("status") == "running":
+            self.previous = {"observedAt": time.time(), "reason": "Previous bridge session ended with an unconfirmed job outcome", **previous}
+            try:
+                self.write(self.interrupted_path, self.previous)
+            except OSError:
+                self.available = False
+
+    def record(self, job):
+        # Never persist arbitrary tool results or input arguments.
+        fields = ("id", "operation", "status", "createdAt", "startedAt", "finishedAt", "context", "error", "errorType", "errorTrace", "diagnostics")
+        payload = {"sessionId": self.session_id, "sessionStartedAt": self.started_at, "pid": os.getpid(),
+                   "updatedAt": time.time(), "job": {key: job[key] for key in fields if key in job}}
+        try:
+            self.write(self.path, payload)
+            self.available = True
+        except (OSError, ValueError):
+            self.available = False
 
 
 class FilePolicy:
@@ -91,6 +336,7 @@ class Dispatcher:
         self.lux = lux_api
         self.policy = policy
         self.owner = threading.get_ident()
+        self.report_context = lambda _context: None
 
     def execute(self, operation, args):
         if threading.get_ident() != self.owner:
@@ -129,20 +375,42 @@ class Dispatcher:
                           "kind": node.getKind(), "hidden": node.isHidden(),
                           "material": node.getMaterial() if node.isObject() else None})
         return {"info": self.lux.getSceneInfo(), "changed": self.lux.isSceneChanged(),
-                "nodes": nodes, "truncated": truncated}
+                "nodes": nodes, "truncated": truncated, "renderEngine": self.render_engine()}
+
+    def render_engine(self):
+        getter = getattr(self.lux, "getRenderEngine", None)
+        if not callable(getter):
+            return {"mode": "unknown", "reason": "getRenderEngine unavailable"}
+        try:
+            code = getter()
+        except Exception as error:
+            return {"mode": "unknown", "reason": type(error).__name__}
+        for name, mode in (("RENDER_ENGINE_PRODUCT", "cpu"), ("RENDER_ENGINE_INTERIOR", "cpu"),
+                           ("RENDER_ENGINE_PRODUCT_GPU", "gpu"), ("RENDER_ENGINE_INTERIOR_GPU", "gpu")):
+            if hasattr(self.lux, name) and code == getattr(self.lux, name):
+                return {"mode": mode, "name": name, "code": code}
+        return {"mode": "unknown", "code": code if isinstance(code, (int, str)) else str(code)}
 
     def open_scene(self, args):
         path = self.policy.path(args.get("path"), suffixes={".bip", ".ksp"})
         discard = boolean(args.get("discardUnsaved", False), "discardUnsaved")
         if self.lux.isSceneChanged() and not discard:
             raise ValueError("Scene has unsaved changes; save it first or set discardUnsaved=true")
-        self.lux.openFile(str(path), dontAsk=True)
+        require_success(self.lux.openFile(str(path), dontAsk=True), "openFile")
         return self.lux.getSceneInfo()
 
     def import_model(self, args):
         path = self.policy.path(args.get("path"))
-        self.lux.importFile(str(path), showOpts=False, dontAsk=True, opts={"import_type": 0})
-        return self.lux.getSceneInfo()
+        count_keys = ("objects", "triangles", "nurbs", "curves")
+        before = self.lux.getSceneInfo()
+        before_nodes = {(node.getID(), parent) for node, parent in self.nodes()}
+        require_success(self.lux.importFile(str(path), showOpts=False, dontAsk=True, opts={"import_type": 0}), "importFile")
+        after = self.lux.getSceneInfo()
+        if all(before.get(key) == after.get(key) for key in count_keys):
+            after_nodes = {(node.getID(), parent) for node, parent in self.nodes()}
+            if before_nodes == after_nodes:
+                raise NativeOperationError("KeyShot importFile returned without adding observable model geometry or scene nodes; check the file format and KeyShot importer")
+        return after
 
     def save_scene(self, args):
         path = self.policy.path(args.get("path"), output=True,
@@ -175,19 +443,31 @@ class Dispatcher:
         look_at = vec(args["lookAt"], "lookAt") if "lookAt" in args else None
         save = boolean(args.get("save", False), "save")
         if camera is not None:
-            self.lux.setCamera(camera)
+            require_success(self.lux.setCamera(camera), "setCamera")
         if any(k in args for k in ("azimuth", "inclination", "twist")):
             old = self.lux.getSphericalCamera()
-            self.lux.setSphericalCamera(args.get("azimuth", old[0]), args.get("inclination", old[1]), args.get("twist", old[2]))
+            require_success(self.lux.setSphericalCamera(args.get("azimuth", old[0]), args.get("inclination", old[1]), args.get("twist", old[2])), "setSphericalCamera")
         if look_at is not None:
-            self.lux.setCameraLookAt(pt=look_at)
+            require_success(self.lux.setCameraLookAt(pt=look_at), "setCameraLookAt")
         if "distance" in args:
-            self.lux.setCameraDistance(args["distance"])
+            require_success(self.lux.setCameraDistance(args["distance"]), "setCameraDistance")
         if "focalLength" in args:
-            self.lux.setCameraFocalLength(args["focalLength"])
+            require_success(self.lux.setCameraFocalLength(args["focalLength"]), "setCameraFocalLength")
         if save:
-            self.lux.saveCamera()
-        return self.list_cameras({})
+            require_success(self.lux.saveCamera(), "saveCamera")
+        actual = self.list_cameras({})
+        if camera is not None:
+            verify_value("active camera", actual["active"], camera)
+        for index, key in enumerate(("azimuth", "inclination", "twist")):
+            if key in args:
+                verify_value(key, actual["spherical"][index], args[key], angle=True)
+        for key in ("distance", "focalLength"):
+            if key in args:
+                verify_value(key, actual[key], args[key])
+        if look_at is not None:
+            for observed, expected in zip(actual["lookAt"], look_at):
+                verify_value("lookAt", observed, expected)
+        return actual
 
     def list_materials(self, args):
         source = args.get("source", "scene")
@@ -203,14 +483,28 @@ class Dispatcher:
         link = boolean(args.get("link", False), "link")
         nodes = self.select_nodes(args.get("nodeIds"))
         for node in nodes:
-            node.setMaterial(material, link=link)
+            objects = []
+            pending = [node]
+            while pending:
+                item = pending.pop()
+                if item.isObject():
+                    objects.append((item, item.getMaterial()))
+                elif item.isGroup() or item.isModel() or item.isModelSet():
+                    pending.extend(item.getChildren())
+            require_success(node.setMaterial(material, link=link), "setMaterial (node %s)" % node.getID())
+            for item, before in objects:
+                actual = item.getMaterial()
+                # KeyShot may give a duplicated material a new scene name.
+                if link or (actual == before and before != material):
+                    verify_value("material on node %s" % item.getID(), actual, material)
         return {"nodeIds": [n.getID() for n in nodes], "material": material}
 
     def set_visibility(self, args):
         visible = boolean(args.get("visible"), "visible")
         nodes = self.select_nodes(args.get("nodeIds"))
         for node in nodes:
-            node.show() if visible else node.hide()
+            require_success(node.show() if visible else node.hide(), "visibility (node %s)" % node.getID())
+            verify_value("visibility on node %s" % node.getID(), not node.isHidden(), visible)
         return {"nodeIds": [n.getID() for n in nodes], "visible": visible}
 
     def get_environment(self, args):
@@ -232,17 +526,25 @@ class Dispatcher:
                 raise ValueError("rotation must be less than 360")
         background = vec(args["background"], "background", 0, 255, True) if "background" in args else None
         if name is not None:
-            self.lux.setActiveEnvironment(name)
+            require_success(self.lux.setActiveEnvironment(name), "setActiveEnvironment")
         env = self.lux.getActiveEnvironment()
         if hdri is not None:
-            env.setLightingEnvironment(str(hdri))
+            require_success(env.setLightingEnvironment(str(hdri)), "setLightingEnvironment")
         if "brightness" in args:
-            env.setBrightness(args["brightness"])
+            require_success(env.setBrightness(args["brightness"]), "setBrightness")
         if "rotation" in args:
-            env.setRotation(args["rotation"])
+            require_success(env.setRotation(args["rotation"]), "setRotation")
         if background is not None:
-            env.setBackgroundColor(background)
-        return self.get_environment({})
+            require_success(env.setBackgroundColor(background), "setBackgroundColor")
+        actual = self.get_environment({})
+        if name is not None:
+            verify_value("active environment", actual["active"], name)
+        for key in ("brightness", "rotation"):
+            if key in args:
+                verify_value(key, actual[key], args[key], angle=key == "rotation")
+        if background is not None:
+            verify_value("background", tuple(actual["background"]), background)
+        return actual
 
     def render_image(self, args):
         path = self.policy.path(args.get("path"), output=True, overwrite=args.get("overwrite", False),
@@ -251,17 +553,25 @@ class Dispatcher:
         height = number(args.get("height", 1080), "height", 16, 8192, True)
         samples = number(args.get("samples", 64), "samples", 1, 4096, True)
         alpha = boolean(args.get("alpha", False), "alpha")
+        engine = self.render_engine()
+        info = self.lux.getSceneInfo()
+        geometry = {key: info.get(key) for key in ("objects", "triangles", "nurbs", "curves")}
+        context = {"renderEngine": engine, "geometry": geometry, "width": width, "height": height,
+                   "samples": samples, "outputPath": str(path)}
+        self.report_context(context)
+        if engine["mode"] == "gpu" and geometry["triangles"] == 0 and isinstance(geometry["nurbs"], (int, float)) and geometry["nurbs"] > 0:
+            raise NativeOperationError("GPU render: NURBS geometry has no triangle mesh; tessellate the model before GPU rendering")
         opts = self.lux.getRenderOptions(defaults=True)
-        opts.setMaxSamplesRendering(samples)
-        opts.setOutputAlphaChannel(alpha)
-        opts.setAddToQueue(False)
-        opts.setBackgroundRendering(False)
+        require_success(opts.setMaxSamplesRendering(samples), "setMaxSamplesRendering")
+        require_success(opts.setOutputAlphaChannel(alpha), "setOutputAlphaChannel")
+        require_success(opts.setAddToQueue(False), "setAddToQueue")
+        require_success(opts.setBackgroundRendering(False), "setBackgroundRendering")
         # Rendering to a fresh sibling prevents an old output from being mistaken
         # for success if the user cancels in KeyShot. Preserve the requested suffix.
         temporary = path.with_name(".keyshot-mcp-" + uuid.uuid4().hex + path.suffix)
         try:
-            result = self.lux.renderImage(str(temporary), width=width, height=height, opts=opts)
-            if result is False or not temporary.is_file() or temporary.stat().st_size == 0:
+            require_success(self.lux.renderImage(str(temporary), width=width, height=height, opts=opts), "renderImage")
+            if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise RuntimeError("Render returned without a new output image (possibly cancelled in KeyShot)")
             # Recheck before publishing: do not clobber a file created during render.
             self.policy.path(str(path), output=True, overwrite=args.get("overwrite", False))
@@ -288,7 +598,7 @@ class Dispatcher:
 
 
 class JobStore:
-    def __init__(self, max_pending=16, history=128):
+    def __init__(self, max_pending=16, history=128, diagnostics=None, journal=None):
         # A small bounded list is sufficient for FIFO scheduling (16 by default).
         # All accesses, including cancellation, are protected by self.lock.
         self.pending = []
@@ -298,6 +608,10 @@ class JobStore:
         self.lock = threading.Lock()
         self.ready = threading.Condition(self.lock)
         self.history = history
+        self.diagnostics = diagnostics or NativeDiagnostics({})
+        self.journal = journal
+        self.log_positions = {}
+        self.diagnostic_samples = {}
 
     def submit(self, operation, args):
         if not isinstance(operation, str) or operation not in OPERATIONS or not isinstance(args, dict):
@@ -317,11 +631,53 @@ class JobStore:
             self.ready.notify()
             return dict(job)
 
+    def report_context(self, context):
+        with self.lock:
+            active = next((job for job in self.jobs.values() if job["status"] == "running"), None)
+            if active is not None:
+                active["context"] = context
+                active = dict(active)
+        if active is not None and self.journal:
+            self.journal.record(active)
+
     def get(self, job_id):
         with self.lock:
             if job_id not in self.jobs:
                 raise KeyError("Unknown job (bridge restarted or history expired)")
-            return dict(self.jobs[job_id])
+            job = dict(self.jobs[job_id])
+            positions = self.log_positions.get(job_id)
+            if positions is None or job["status"] != "running" or time.time() - job["startedAt"] < DISPATCH_STALE_SECONDS:
+                return job
+            now = time.monotonic()
+            sampled_at, diagnostics = self.diagnostic_samples.get(job_id, (0, {}))
+            if now - sampled_at < 2:
+                if diagnostics:
+                    job["diagnostics"] = diagnostics
+                return job
+            self.diagnostic_samples[job_id] = (now, diagnostics)
+        fresh = self.diagnostics.collect(positions, inspect_dialogs=True)
+        lines = list(dict.fromkeys(diagnostics.get("nativeLogLines", []) + fresh.get("nativeLogLines", [])))[-12:]
+        dialogs = []
+        for dialog in diagnostics.get("possibleDialogs", []) + fresh.get("possibleDialogs", []):
+            if dialog not in dialogs:
+                dialogs.append(dialog)
+        diagnostics = {}
+        if lines:
+            diagnostics["nativeLogLines"] = lines
+        if dialogs:
+            diagnostics["possibleDialogs"] = dialogs[-4:]
+        diagnostics = self.diagnostics.classify(diagnostics)
+        with self.lock:
+            # Native execution may have finished while the diagnostic probe ran.
+            current = self.jobs.get(job_id)
+            if current is None:
+                return job
+            job = dict(current)
+            if job["status"] == "running":
+                self.diagnostic_samples[job_id] = (now, diagnostics)
+                if diagnostics:
+                    job["diagnostics"] = diagnostics
+        return job
 
     def cancel(self, job_id):
         with self.lock:
@@ -341,16 +697,40 @@ class JobStore:
                 return
             job_id, operation, args = self.pending.pop(0)
             self.jobs[job_id].update(status="running", startedAt=time.time())
+            running = dict(self.jobs[job_id])
+        if self.journal:
+            self.journal.record(running)
+        positions = self.diagnostics.checkpoint()
+        with self.lock:
+            self.log_positions[job_id] = positions
         try:
             result = dispatcher.execute(operation, args)
             # Validate serialization before marking native work successful.
             json.dumps(result, allow_nan=False)
             update = {"status": "succeeded", "result": result}
         except Exception as error:
-            update = {"status": "failed", "error": str(error)}
+            update = {"status": "failed", "error": self.diagnostics.redact(str(error) or type(error).__name__),
+                      "errorType": type(error).__name__,
+                      "errorTrace": [{"function": frame.name, "line": frame.lineno}
+                                     for frame in traceback.extract_tb(error.__traceback__)[-8:]]}
+        diagnostics = self.diagnostics.collect(positions)
+        if diagnostics:
+            update["diagnostics"] = diagnostics
         with self.lock:
+            self.log_positions.pop(job_id, None)
+            _, sampled = self.diagnostic_samples.pop(job_id, (0, {}))
+            if sampled.get("possibleDialogs"):
+                update.setdefault("diagnostics", {})["possibleDialogs"] = sampled["possibleDialogs"]
+            if sampled.get("nativeLogLines"):
+                current_lines = update.setdefault("diagnostics", {}).get("nativeLogLines", [])
+                update["diagnostics"]["nativeLogLines"] = list(dict.fromkeys(sampled["nativeLogLines"] + current_lines))[-12:]
+            classified = self.diagnostics.classify(update.get("diagnostics", {}), update.get("error", ""))
+            if classified:
+                update["diagnostics"] = classified
             self.jobs[job_id].update(**update, finishedAt=time.time())
-
+            finished = dict(self.jobs[job_id])
+        if self.journal:
+            self.journal.record(finished)
         return True
 
     def close(self):
@@ -378,7 +758,7 @@ class JobStore:
         with self.lock:
             for job in self.jobs.values():
                 if job["status"] == "running":
-                    return {key: job[key] for key in ("id", "operation", "startedAt")}
+                    return {key: job[key] for key in ("id", "operation", "startedAt", "context") if key in job}
         return None
 
 
@@ -387,10 +767,15 @@ def dispatch_status(server, store, stop):
     active = store.active_job()
     state = ("stopping" if stop.is_set() else "busy" if active else
              "stalled" if age >= DISPATCH_STALE_SECONDS else "ready")
-    return {"dispatchMode": server.dispatch_mode, "timerTicks": server.timer_ticks,
-            "dispatchAgeSeconds": round(age, 2), "dispatchState": state,
-            "activeJob": active, "stopping": stop.is_set(),
-            "stopReason": server.stop_reason}
+    status = {"dispatchMode": server.dispatch_mode, "timerTicks": server.timer_ticks,
+              "dispatchAgeSeconds": round(age, 2), "dispatchState": state,
+              "activeJob": active, "stopping": stop.is_set(), "stopReason": server.stop_reason}
+    if store.journal:
+        status.update(sessionId=store.journal.session_id, sessionStartedAt=store.journal.started_at,
+                      journalAvailable=store.journal.available)
+        if store.journal.previous:
+            status["previousInterruptedJob"] = store.journal.previous
+    return status
 
 
 def make_http_server(config, store, policy, stop):
@@ -428,9 +813,21 @@ def make_http_server(config, store, policy, stop):
             if not self.authenticated():
                 return
             if self.path == "/health":
+                status = dispatch_status(self.server, store, stop)
+                if status["activeJob"] is not None:
+                    try:
+                        job = store.get(status["activeJob"]["id"])
+                        if job.get("diagnostics"):
+                            status["activeJob"]["diagnostics"] = job["diagnostics"]
+                    except KeyError:
+                        pass
+                elif status["dispatchState"] == "stalled":
+                    dialogs = store.diagnostics.dialogs()
+                    if dialogs:
+                        status["possibleDialogs"] = dialogs
                 self.respond(200, {"bridgeVersion": "0.2.0", "targetVersion": "KeyShot Studio 2025",
                                    "operations": sorted(OPERATIONS), "allowedRoots": [str(p) for p in policy.roots],
-                                   **dispatch_status(self.server, store, stop),
+                                   **status,
                                    "idleSeconds": config.get("idleSeconds", 0),
                                    "jobs": store.counts(), "stopping": stop.is_set()})
             elif self.path.startswith("/jobs/"):
@@ -479,7 +876,9 @@ def make_http_server(config, store, policy, stop):
                 self.respond(404, {"error": "Not found"})
                 return
             try:
-                self.respond(200, store.cancel(self.path.removeprefix("/jobs/")))
+                job_id = self.path.removeprefix("/jobs/")
+                store.cancel(job_id)
+                self.respond(200, store.get(job_id))
             except KeyError as error:
                 self.respond(404, {"error": str(error)})
 
@@ -728,6 +1127,13 @@ def write_status(path, server, store, stop):
     try:
         record = {"pid": os.getpid(), "updatedAt": time.time(),
                   **dispatch_status(server, store, stop), "jobs": store.counts()}
+        if record["activeJob"] is not None:
+            try:
+                current = store.get(record["activeJob"]["id"])
+                if current.get("diagnostics"):
+                    record["activeJob"]["diagnostics"] = current["diagnostics"]
+            except KeyError:
+                pass
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(record, indent=2), encoding="utf-8")
         os.replace(temporary, path)
@@ -801,7 +1207,9 @@ def main(config_path=None):
         raise RuntimeError("Foreground mode requires KeyShot lux.sync() for event handling.")
     policy = FilePolicy(config.get("allowedRoots"))
     dispatcher = Dispatcher(lux, policy)
-    store = JobStore()
+    journal = CrashJournal(config_path)
+    store = JobStore(diagnostics=NativeDiagnostics(config), journal=journal)
+    dispatcher.report_context = store.report_context
     stop = threading.Event()
     idle = config.get("idleSeconds", 0)
     marker = config_path.with_suffix(".stop")
@@ -810,6 +1218,7 @@ def main(config_path=None):
     except OSError as error:
         raise RuntimeError("Cannot bind bridge. Check the local IP and whether another bridge owns the port. "
                            + str(error)) from error
+    journal.recover()
     session = Session(store, dispatcher, stop, idle, marker, server)
     worker = threading.Thread(target=serve, args=(server, stop, store, config_path.with_suffix(".status.json")), daemon=True)
     session.worker = worker

@@ -168,7 +168,15 @@ func New(client *bridge.Client) (*mcp.Server, error) {
 				result, err = client.Execute(ctx, strings.TrimPrefix(def.Name, "keyshot_"), args)
 			}
 			if err != nil {
-				return textResult(map[string]any{"error": err.Error()}, true)
+				failure := map[string]any{"error": err.Error()}
+				var jobError *bridge.JobError
+				if errors.As(err, &jobError) {
+					failure["job"] = jobError.Job
+				}
+				if evidence := client.UnavailableEvidence(err); evidence != nil {
+					failure["diagnostics"] = evidence
+				}
+				return textResult(failure, true)
 			}
 			return textResult(result, false)
 		})

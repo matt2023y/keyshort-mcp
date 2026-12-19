@@ -1,10 +1,14 @@
 import concurrent.futures
 import errno
 import tempfile
+import subprocess
+import sys
+import json
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 from fake_keyshot import Dispatcher, FakeLux, FilePolicy, JobStore
+from keyshot_bridge import NativeDiagnostics, CrashJournal
 
 
 class BridgeTests(unittest.TestCase):
@@ -63,6 +67,8 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(camera["lookAt"], (1, 2, 3))
         self.dispatcher.execute("apply_material", {"nodeIds": [1], "material": "Glass"})
         self.assertEqual(self.lux.root.children[0].material, "Glass")
+        self.dispatcher.execute("apply_material", {"nodeIds": [0], "material": "Plastic"})
+        self.assertEqual(self.lux.root.children[1].material, "Plastic")
         env = self.dispatcher.execute("set_environment", {"rotation": 180, "background": [10, 20, 30]})
         self.assertEqual(env["rotation"], 180)
 
@@ -86,6 +92,132 @@ class BridgeTests(unittest.TestCase):
         store.run_one(self.dispatcher)
         self.assertEqual(store.get(job["id"])["status"], "failed")
         self.assertIn("directory", store.get(job["id"])["error"])
+
+    def test_native_failure_and_noop_are_detected(self):
+        model = self.root / "model.bip"
+        model.write_text("model")
+        self.lux.importFile = lambda *args, **kwargs: False
+        store = JobStore()
+        job = store.submit("import_model", {"path": str(model)})
+        store.run_one(self.dispatcher)
+        failure = store.get(job["id"])
+        self.assertEqual(failure["status"], "failed")
+        self.assertEqual(failure["errorType"], "NativeOperationError")
+        self.assertIn("importFile", failure["error"])
+        self.assertTrue(failure["errorTrace"])
+        self.lux.importFile = lambda *args, **kwargs: None
+        with self.assertRaisesRegex(RuntimeError, "without adding observable model geometry or scene nodes"):
+            self.dispatcher.execute("import_model", {"path": str(model)})
+        self.lux.root.children[0].hide = lambda: None
+        with self.assertRaisesRegex(RuntimeError, "did not confirm visibility"):
+            self.dispatcher.execute("set_visibility", {"nodeIds": [1], "visible": False})
+        self.lux.setCameraDistance = lambda distance: None
+        with self.assertRaisesRegex(RuntimeError, "did not confirm distance"):
+            self.dispatcher.execute("set_camera", {"distance": 100})
+
+    def test_native_log_evidence_is_new_bounded_and_redacted(self):
+        log = self.root / "KeyShot.log"
+        log.write_text("Old error from another operation\n")
+        diagnostics = NativeDiagnostics({"token": "private-token"})
+        diagnostics.paths = [log]
+        store = JobStore(diagnostics=diagnostics)
+        original = self.lux.getSceneInfo
+
+        def failure():
+            with log.open("a") as output:
+                output.write("Informational message\nGPU error wglMakeCurrent failed private-token\n")
+            raise RuntimeError("Native failure")
+
+        self.lux.getSceneInfo = failure
+        job = store.submit("get_scene", {})
+        store.run_one(self.dispatcher)
+        failed = store.get(job["id"])
+        self.assertEqual(failed["diagnostics"]["nativeLogLines"], ["GPU error wglMakeCurrent failed [redacted]"])
+        self.assertEqual(failed["errorType"], "RuntimeError")
+        self.lux.getSceneInfo = original
+        next_job = store.submit("get_scene", {})
+        store.run_one(self.dispatcher)
+        self.assertNotIn("diagnostics", store.get(next_job["id"]))
+
+    def test_gpu_preflight_and_native_error_classification(self):
+        self.lux.RENDER_ENGINE_PRODUCT_GPU = 3
+        self.lux.getRenderEngine = lambda: 3
+        self.lux.getSceneInfo = lambda: {"objects": 2, "triangles": 0, "nurbs": 27, "curves": 0}
+        journal = CrashJournal(self.root / "config.json")
+        store = JobStore(journal=journal)
+        self.dispatcher.report_context = store.report_context
+        path = self.root / "gpu.png"
+        self.lux.renderImage = lambda *_args, **_kwargs: self.fail("GPU render invoked despite pure NURBS")
+        job = store.submit("render_image", {"path": str(path), "width": 32, "height": 32})
+        store.run_one(self.dispatcher)
+        failed = store.get(job["id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["context"]["renderEngine"]["mode"], "gpu")
+        self.assertIn("gpuUnsupportedGeometry", [item["category"] for item in failed["diagnostics"]["nativeFindings"]])
+        self.assertEqual(journal.read(journal.path)["job"]["status"], "failed")
+        self.assertFalse(path.exists())
+        diagnostics = NativeDiagnostics({}).classify({"nativeLogLines": ["CUDA_ERROR_OUT_OF_MEMORY", "wglMakeCurrent() failed", "DXGI_ERROR_DEVICE_REMOVED", "Access violation 0xc0000005"]})
+        categories = {item["category"] for item in diagnostics["nativeFindings"]}
+        self.assertTrue({"gpuMemory", "graphicsContext", "gpuDriverReset", "gpuCompute", "nativeCrash"}.issubset(categories))
+
+    def test_crash_journal_survives_abrupt_process_exit(self):
+        # The child dies inside a fake native renderer; the real KeyShot is untouched.
+        child = """
+import os, sys
+from pathlib import Path
+from fake_keyshot import FakeLux, Dispatcher, FilePolicy, JobStore
+from keyshot_bridge import CrashJournal
+root = Path(sys.argv[1])
+lux = FakeLux()
+lux.RENDER_ENGINE_PRODUCT_GPU = 3
+lux.getRenderEngine = lambda: 3
+lux.getSceneInfo = lambda: {'objects': 1, 'triangles': 12, 'nurbs': 0, 'curves': 0}
+lux.renderImage = lambda *args, **kwargs: os._exit(77)
+journal = CrashJournal(root / 'config.json')
+store = JobStore(journal=journal)
+dispatcher = Dispatcher(lux, FilePolicy([str(root)]))
+dispatcher.report_context = store.report_context
+store.submit('render_image', {'path': str(root / 'interrupted.png'), 'width': 32, 'height': 32})
+store.run_one(dispatcher)
+"""
+        result = subprocess.run([sys.executable, "-S", "-c", child, str(self.root)], cwd=Path(__file__).parent, timeout=10)
+        self.assertEqual(result.returncode, 77)
+        journal = CrashJournal(self.root / "config.json")
+        record = json.loads(journal.path.read_text())
+        self.assertEqual(record["job"]["status"], "running")
+        self.assertEqual(record["job"]["context"]["renderEngine"]["mode"], "gpu")
+        self.assertEqual(record["job"]["context"]["geometry"]["triangles"], 12)
+        self.assertFalse((self.root / "interrupted.png").exists())
+        journal.recover()
+        self.assertEqual(journal.previous["job"]["id"], record["job"]["id"])
+        self.assertEqual(journal.read(journal.interrupted_path)["job"]["status"], "running")
+        store = JobStore(journal=journal)
+        job = store.submit("get_scene", {})
+        store.run_one(self.dispatcher)
+        self.assertEqual(journal.read(journal.path)["job"]["id"], job["id"])
+        self.assertEqual(journal.read(journal.interrupted_path)["job"]["id"], record["job"]["id"])
+
+    def test_running_diagnostics_capture_possible_dialog_without_failing_job(self):
+        diagnostics = NativeDiagnostics({})
+        diagnostics.paths = []
+        store = JobStore(diagnostics=diagnostics)
+        job = store.submit("get_scene", {})
+        original = self.lux.getSceneInfo
+        observed = {"title": "Geometry error", "class": "#32770", "text": ["NURBS not supported"]}
+
+        def read_scene():
+            with store.lock:
+                store.jobs[job["id"]]["startedAt"] -= 10
+            with patch.object(diagnostics, "dialogs", return_value=[observed]):
+                live = store.get(job["id"])
+                self.assertEqual(live["status"], "running")
+                self.assertEqual(live["diagnostics"]["possibleDialogs"], [observed])
+            return original()
+
+        self.lux.getSceneInfo = read_scene
+        store.run_one(self.dispatcher)
+        self.assertEqual(store.get(job["id"])["status"], "succeeded")
+        self.assertEqual(store.get(job["id"])["diagnostics"]["possibleDialogs"], [observed])
 
     def test_cancel_immediately_releases_queue_capacity(self):
         store = JobStore(max_pending=2)
